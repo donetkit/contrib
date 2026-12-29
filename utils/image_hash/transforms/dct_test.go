@@ -75,26 +75,28 @@ func TestDCT2D(t *testing.T) {
 }
 
 func TestFastDCT2D(t *testing.T) {
-	size := 64
-	arr := make([]float64, size*size)
-	arr2 := make([][]float64, size)
-
-	for x := 0; x < size; x++ {
-		arr2[x] = make([]float64, size)
-		for i := 0; i < size; i++ {
-			val := rand.Float64()
-			arr[64*i+x] = val
-			arr2[x][i] = val
+	const size = 64
+	// Use the same row-major input for both implementations. Transposing only
+	// one input reverses the two passes and changes floating-point rounding.
+	for _, seed := range []int64{0, 1, 42, 20261228} {
+		rng := rand.New(rand.NewSource(seed))
+		flat := make([]float64, size*size)
+		grid := make([][]float64, size)
+		for row := range size {
+			grid[row] = make([]float64, size)
+			for col := range size {
+				v := rng.Float64()
+				flat[row*size+col] = v
+				grid[row][col] = v
+			}
 		}
-	}
-
-	arr2 = DCT2D(arr2, 64, 64)
-	dct2dFast(&arr)
-
-	for x := 0; x < size; x++ {
-		for i := 0; i < size; i++ {
-			if float32(arr[64*i+x]) != float32(arr2[x][i]) {
-				t.Error(arr[64*i+x], "!=", arr2[x][i])
+		want := DCT2D(grid, size, size)
+		dct2dFast(&flat)
+		for row := range size {
+			for col := range size {
+				if got := flat[row*size+col]; got != want[row][col] {
+					t.Fatalf("seed %d coefficient [%d,%d]: got %.17g, want %.17g", seed, row, col, got, want[row][col])
+				}
 			}
 		}
 	}

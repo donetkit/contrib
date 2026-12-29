@@ -2,10 +2,11 @@ package consul
 
 import (
 	"errors"
-	"github.com/donetkit/contrib/pkg/discovery/servicediscovery"
-	"github.com/hashicorp/consul/api"
-	"github.com/hashicorp/consul/api/watch"
 	"sync"
+
+	"github.com/donetkit/contrib/pkg/discovery/servicediscovery"
+	"github.com/hashicorp/consul/api/v2"
+	"github.com/hashicorp/consul/api/v2/watch"
 )
 
 type Watcher struct {
@@ -14,7 +15,8 @@ type Watcher struct {
 	wp       *watch.Plan
 	watchers map[string]*watch.Plan
 	exit     chan bool
-	locker   sync.RWMutex
+	locker   sync.Mutex
+	stopOnce sync.Once
 
 	next     chan *servicediscovery.Result
 	services map[string][]*servicediscovery.Service
@@ -41,8 +43,8 @@ func newWatcher(client *api.Client, opts ...servicediscovery.WatchOption) (servi
 	}
 
 	wp.Handler = cw.handle
-	go wp.RunWithClientAndHclog(client, nil)
 	cw.wp = wp
+	go wp.RunWithClientAndHclog(client, nil)
 
 	return cw, nil
 }
@@ -60,226 +62,135 @@ func (cw *Watcher) Next() (*servicediscovery.Result, error) {
 }
 
 func (cw *Watcher) Stop() {
-	select {
-	case <-cw.exit:
-		return
-	default:
+	cw.stopOnce.Do(func() {
+		// Wake blocked publishers before taking the lock they use for event ordering.
 		close(cw.exit)
-		if cw.wp == nil {
-			return
+		cw.locker.Lock()
+		defer cw.locker.Unlock()
+		if cw.wp != nil {
+			cw.wp.Stop()
 		}
-		cw.wp.Stop()
-
-		// drain results
-		for {
+		for _, plan := range cw.watchers {
+			plan.Stop()
+		}
+		clear(cw.watchers)
+		clear(cw.services)
+		for len(cw.next) > 0 {
 			select {
 			case <-cw.next:
 			default:
 				return
 			}
 		}
+	})
+}
+
+func (cw *Watcher) emit(action string, svc *servicediscovery.Service) {
+	select {
+	case <-cw.exit:
+	case cw.next <- &servicediscovery.Result{Action: action, Service: svc}:
 	}
 }
 
-func (cw *Watcher) handle(idx uint64, data interface{}) {
+func (cw *Watcher) handle(_ uint64, data any) {
 	services, ok := data.(map[string][]string)
 	if !ok {
 		return
 	}
-	for service, _ := range services {
-		// Filter on watch options
-		// wo.Service: Only watch services we care about
-		if len(cw.option.Service) > 0 && service != cw.option.Service {
+	cw.locker.Lock()
+	defer cw.locker.Unlock()
+	select {
+	case <-cw.exit:
+		return
+	default:
+	}
+	for name := range services {
+		if cw.option.Service != "" && name != cw.option.Service {
 			continue
 		}
-
-		if _, ok := cw.watchers[service]; ok {
+		if cw.watchers[name] != nil {
 			continue
 		}
-		wp, err := watch.Parse(map[string]interface{}{
-			"type":    "service",
-			"service": service,
-		})
-		if err == nil {
-			wp.Handler = cw.serviceHandler
-
-			go wp.RunWithClientAndHclog(cw.client, nil)
-			cw.watchers[service] = wp
-			cw.next <- &servicediscovery.Result{Action: "create", Service: &servicediscovery.Service{Name: service}}
+		plan, err := watch.Parse(map[string]any{"type": "service", "service": name})
+		if err != nil {
+			continue
 		}
+		plan.Handler = func(_ uint64, data any) { cw.serviceHandler(name, plan, data) }
+		cw.watchers[name] = plan
+		cw.emit("create", &servicediscovery.Service{Name: name})
+		go plan.RunWithClientAndHclog(cw.client, nil)
 	}
-	cw.locker.RLock()
-	// make a copy
-	discoveryServices := make(map[string][]*servicediscovery.Service)
-	for k, v := range cw.services {
-		discoveryServices[k] = v
-	}
-	cw.locker.RUnlock()
-
-	// remove unknown services from registry
-	// save the things we want to delete
-	deleted := make(map[string][]*servicediscovery.Service)
-
-	for service, _ := range discoveryServices {
-		if _, ok := services[service]; !ok {
-			cw.locker.Lock()
-			// save this before deleting
-			deleted[service] = cw.services[service]
-			delete(cw.services, service)
-			cw.locker.Unlock()
+	for name, plan := range cw.watchers {
+		if _, ok := services[name]; ok {
+			continue
 		}
-	}
-
-	// remove unknown services from watchers
-	for service, w := range cw.watchers {
-		if _, ok := services[service]; !ok {
-			w.Stop()
-			delete(cw.watchers, service)
-			for _, oldService := range deleted[service] {
-				// send a delete for the service nodes that we're removing
-				cw.next <- &servicediscovery.Result{Action: "delete", Service: oldService}
-			}
-			// sent the empty list as the last resort to indicate to delete the entire service
-			cw.next <- &servicediscovery.Result{Action: "delete", Service: &servicediscovery.Service{Name: service}}
+		plan.Stop()
+		delete(cw.watchers, name)
+		for _, svc := range cw.services[name] {
+			cw.emit("delete", svc)
 		}
+		delete(cw.services, name)
+		cw.emit("delete", &servicediscovery.Service{Name: name})
 	}
-
 }
 
-func (cw *Watcher) serviceHandler(idx uint64, data interface{}) {
+func (cw *Watcher) serviceHandler(name string, plan *watch.Plan, data any) {
 	entries, ok := data.([]*api.ServiceEntry)
 	if !ok {
 		return
 	}
-	serviceMap := map[string]*servicediscovery.Service{}
-	serviceName := ""
-
-	for _, e := range entries {
-
-		serviceName = e.Service.Service
-		// service ID is now the node id
-		id := e.Service.ID
-		key := e.Service.Service
-
-		address := e.Service.Address
-
-		// use node address
-		if len(address) == 0 {
-			address = e.Node.Address
+	current := &servicediscovery.Service{Name: name}
+	ids := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry == nil || entry.Service == nil || entry.Service.Service != name {
+			continue
 		}
-
-		svc, ok := serviceMap[key]
-		if !ok {
-			svc = &servicediscovery.Service{
-				Name: e.Service.Service,
-			}
-			serviceMap[key] = svc
-		}
-
-		var del bool
-
-		for _, check := range e.Checks {
-			// delete the node if the status is critical
-			if check.Status == "critical" {
-				del = true
+		healthy := true
+		for _, check := range entry.Checks {
+			if check != nil && check.Status == api.HealthCritical {
+				healthy = false
 				break
 			}
 		}
-
-		// if delete then skip the node
-		if del {
+		if !healthy {
 			continue
 		}
-
-		svc.Nodes = append(svc.Nodes, &servicediscovery.DefaultServiceInstance{
-			Id:          id,
-			ServiceName: serviceName,
-			Host:        address,
-			Port:        uint64(e.Service.Port),
-			ClusterName: "",
-			Enable:      true,
-			Weight:      10,
-			Healthy:     true,
-			Metadata:    nil,
+		svc := entry.Service
+		addr := svc.Address
+		if addr == "" && entry.Node != nil {
+			addr = entry.Node.Address
+		}
+		ids[svc.ID] = struct{}{}
+		current.Nodes = append(current.Nodes, &servicediscovery.DefaultServiceInstance{
+			Id: svc.ID, ServiceName: name, Host: addr, Port: uint64(svc.Port), Enable: true, Weight: 10, Healthy: true,
 		})
 	}
-
-	cw.locker.RLock()
-	// make a copy
-	discoveryServices := make(map[string][]*servicediscovery.Service)
-	for k, v := range cw.services {
-		discoveryServices[k] = v
-	}
-	cw.locker.RUnlock()
-
-	var newServices []*servicediscovery.Service
-
-	// serviceMap is the new set of services keyed by name+version
-	for _, newService := range serviceMap {
-		// append to the new set of cached services
-		newServices = append(newServices, newService)
-
-		// check if the service exists in the existing cache
-		oldServices, ok := discoveryServices[serviceName]
-		if !ok {
-			// does not exist? then we're creating brand new entries
-			cw.next <- &servicediscovery.Result{Action: "create", Service: newService}
-			continue
-		}
-
-		// service exists. ok let's figure out what to update and delete version wise
-		action := "create"
-
-		for _, oldService := range oldServices {
-			// does this version exist?
-			// no? then default to create
-			if oldService.Version != newService.Version {
-				continue
-			}
-
-			// yes? then it's an update
-			action = "update"
-
-			var nodes []servicediscovery.ServiceInstance
-			// check the old nodes to see if they've been deleted
-			for _, oldNode := range oldService.Nodes {
-				var seen bool
-				for _, newNode := range newService.Nodes {
-					if newNode.GetId() == oldNode.GetId() {
-						seen = true
-						break
-					}
-				}
-				// does the old node exist in the new set of nodes
-				// no? then delete that shit
-				if !seen {
-					nodes = append(nodes, oldNode)
-				}
-			}
-
-			// it's an update rather than creation
-			if len(nodes) > 0 {
-				delService := CopyService(oldService)
-				delService.Nodes = nodes
-				cw.next <- &servicediscovery.Result{Action: "delete", Service: delService}
-			}
-		}
-
-		cw.next <- &servicediscovery.Result{Action: action, Service: newService}
-	}
-
-	// Now check old versions that may not be in new services map
-	for _, old := range discoveryServices[serviceName] {
-		// old version does not exist in new version map
-		// kill it with fire!
-		if _, ok := serviceMap[old.Version]; !ok {
-			cw.next <- &servicediscovery.Result{Action: "delete", Service: old}
-		}
-	}
-
 	cw.locker.Lock()
-	cw.services[serviceName] = newServices
-	cw.locker.Unlock()
+	defer cw.locker.Unlock()
+	// Ignore a late callback after deregistration or replacement of this plan.
+	if cw.watchers[name] != plan {
+		return
+	}
+	previous := cw.services[name]
+	action := "create"
+	for _, old := range previous {
+		action = "update"
+		var removed []servicediscovery.ServiceInstance
+		for _, node := range old.Nodes {
+			if _, exists := ids[node.GetId()]; !exists {
+				removed = append(removed, node)
+			}
+		}
+		if len(removed) > 0 {
+			cw.emit("delete", &servicediscovery.Service{Name: name, Version: old.Version, Nodes: removed})
+		}
+	}
+	if len(current.Nodes) == 0 {
+		delete(cw.services, name)
+		return
+	}
+	cw.services[name] = []*servicediscovery.Service{CopyService(current)}
+	cw.emit(action, current)
 }
 
 func CopyService(service *servicediscovery.Service) *servicediscovery.Service {

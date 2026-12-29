@@ -21,7 +21,7 @@ const (
 
 func main() {
 	//var traceServer *tracer.Server
-	//tp, err := tracer.NewTracerProvider(service, "127.0.0.1", environment, 6831, nil)
+	//tp, err := tracer.NewTracerProvider(service, "127.0.0.1", environment, 4318, nil)
 	//if err == nil {
 	//	jaeger := tracer.Jaeger{}
 	//	traceServer = tracer.New(tracer.WithName(service), tracer.WithProvider(tp), tracer.WithPropagators(jaeger))

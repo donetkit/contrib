@@ -10,9 +10,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/donetkit/contrib/utils/image_hash/transforms"
 	"image"
 	"sync"
+
+	"github.com/donetkit/contrib/utils/image_hash/transforms"
 )
 
 //go:generate msgp
@@ -25,7 +26,7 @@ func NewPHash64(img image.Image) (phash PHash64, err error) {
 	if img != nil {
 		size = img.Bounds().Size()
 	}
-	if size.X != size.Y && size.X != 64 {
+	if size != image.Pt(64, 64) {
 		err = errors.New("error image size incompatible. PHash requires 64x64 image")
 		return
 	}
@@ -55,7 +56,7 @@ func NewPHash256(img image.Image) (phash PHash256, err error) {
 	if img != nil {
 		size = img.Bounds().Size()
 	}
-	if size.X != size.Y && size.X != 256 {
+	if size != image.Pt(256, 256) {
 		err = errors.New("error image size incompatible. PHash256 requires 256x256 image")
 		return
 	}
@@ -83,13 +84,12 @@ func NewPHash256(img image.Image) (phash PHash256, err error) {
 // Implementation follows
 // http://www.hackerfactor.com/blog/index.php?/archives/432-Looks-Like-It.html
 func NewAHash(img image.Image) (ahash Ahash, err error) {
-	if img == nil {
+	if img == nil || img.Bounds().Dx() < 8 || img.Bounds().Dy() < 8 {
 		err = ErrImageObject
 		return
 	}
 
 	// Create 64bits hash.
-	//resized := resize.Resize(8, 8, img, resize.Bilinear)
 	pixels := transforms.Rgb2Gray(img)
 	flattens := transforms.FlattenPixels(pixels, 8, 8)
 	avg := transforms.MeanOfPixels(flattens)

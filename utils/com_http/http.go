@@ -3,7 +3,6 @@ package com_http
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -98,6 +97,9 @@ func (c *httpclient) Upload(ctx context.Context, reqURL string, form UploadForm,
 
 // NewHTTPClient returns a new http client
 func NewHTTPClient(client *http.Client) HTTPClient {
+	if client == nil {
+		client = http.DefaultClient
+	}
 	return &httpclient{
 		client: client,
 	}
@@ -111,11 +113,10 @@ var defaultHTTPClient = NewHTTPClient(&http.Client{
 			Timeout:   30 * time.Second,
 			KeepAlive: 60 * time.Second,
 		}).DialContext,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-		},
-		MaxIdleConns:          0,
-		MaxIdleConnsPerHost:   1000,
+		ForceAttemptHTTP2:     true,
+		ResponseHeaderTimeout: 30 * time.Second,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
 		MaxConnsPerHost:       1000,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,

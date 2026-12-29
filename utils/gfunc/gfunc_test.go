@@ -36,3 +36,12 @@ func funcTest(value interface{}) {
 	fmt.Println("funcTest", value)
 	time.Sleep(time.Millisecond * 100)
 }
+
+func TestCanceledCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := AsyncCall(ctx, nil, func(any) { t.Error("canceled callback ran") })
+	if err != context.Canceled {
+		t.Fatal(err)
+	}
+}

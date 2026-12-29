@@ -2,37 +2,46 @@ package memory
 
 import (
 	"context"
-	"encoding/binary"
-	icache "github.com/donetkit/contrib/utils/cache"
 	"hash/fnv"
 	"runtime"
 	"time"
+	"weak"
+
+	icache "github.com/donetkit/contrib/utils/cache"
 )
 
-func (j *janitor) Run(c *Cache) {
-	j.stop = make(chan bool)
-	tick := time.Tick(j.Interval)
-	for {
-		select {
-		case <-tick:
-			c.DeleteExpired()
-		case <-j.stop:
-			return
+// Keep only a weak reference while the cleanup goroutine waits for a tick.
+func startJanitor[T any](target *T, interval time.Duration, clean func(*T)) *janitor {
+	j := &janitor{stop: make(chan struct{})}
+	ref := weak.Make(target)
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				obj := ref.Value()
+				if obj == nil {
+					return
+				}
+				clean(obj)
+			case <-j.stop:
+				return
+			}
 		}
+	}()
+	return j
+}
+
+func (j *janitor) close() {
+	if j != nil {
+		j.once.Do(func() { close(j.stop) })
 	}
 }
 
-func stopJanitor(c *Cache) {
-	c.janitor.stop <- true
-}
-
-func runJanitor(c *Cache, ci time.Duration) {
-	j := &janitor{
-		Interval: ci,
-	}
-	c.janitor = j
-	go j.Run(c)
-}
+// Close stops background cleanup. Lazy expiration still works.
+func (c *Cache) Close()         { c.janitor.close() }
+func (sc *ShardedCache) Close() { sc.janitor.close() }
 
 func newCache(de time.Duration) *Cache {
 	if de == 0 {
@@ -58,14 +67,9 @@ func New(opts ...Option) *Cache {
 		opt(cfg)
 	}
 	c := newCache(cfg.defaultExpiration)
-	// This trick ensures that the janitor goroutine (which--granted it
-	// was enabled--is running DeleteExpired on c forever) does not keep
-	// the returned C object from being garbage collected. When it is
-	// garbage collected, the finalizer stops the janitor goroutine, after
-	// which c can be collected.
 	if cfg.cleanupInterval > 0 {
-		runJanitor(c, cfg.cleanupInterval)
-		runtime.SetFinalizer(c, stopJanitor)
+		c.janitor = startJanitor(c, cfg.cleanupInterval, (*Cache).DeleteExpired)
+		runtime.AddCleanup(c, (*janitor).close, c.janitor)
 	}
 	return c
 }
@@ -73,21 +77,21 @@ func New(opts ...Option) *Cache {
 type ShardedCache struct {
 	m       uint32
 	cs      []*Cache
-	janitor *shardedJanitor
+	janitor *janitor
 }
 
 func (sc *ShardedCache) bucket(k string) *Cache {
 	h := fnv.New32()
 	h.Write([]byte(k))
-	n := binary.BigEndian.Uint32(h.Sum(nil))
+	n := h.Sum32()
 	return sc.cs[n%sc.m]
 }
 
-func (sc *ShardedCache) WithDB(db int) icache.ICache {
-	return sc.bucket("").WithDB(db)
+func (sc *ShardedCache) WithDB(db int) icache.IMemoryCache {
+	return sc
 }
-func (sc *ShardedCache) WithContext(ctx context.Context) icache.ICache {
-	return sc.bucket("").WithContext(ctx)
+func (sc *ShardedCache) WithContext(ctx context.Context) icache.IMemoryCache {
+	return sc
 }
 func (sc *ShardedCache) Get(key string) interface{} {
 	return sc.bucket(key).Get(key)
@@ -101,8 +105,25 @@ func (sc *ShardedCache) Set(key string, val interface{}, timeout time.Duration) 
 func (sc *ShardedCache) IsExist(key string) bool {
 	return sc.bucket(key).IsExist(key)
 }
-func (sc *ShardedCache) Delete(key string) (int64, error) {
-	return sc.bucket(key).Delete(key), nil
+func (sc *ShardedCache) Delete(keys ...string) int64 {
+	var n int64
+	for _, k := range keys {
+		n += sc.bucket(k).Delete(k)
+	}
+	return n
+}
+func (sc *ShardedCache) SetNX(k string, v any, ttl time.Duration) bool {
+	return sc.bucket(k).SetNX(k, v, ttl)
+}
+func (sc *ShardedCache) SetEX(k string, v any, ttl time.Duration) error {
+	return sc.bucket(k).SetEX(k, v, ttl)
+}
+func (sc *ShardedCache) Exists(keys ...string) int64 {
+	var n int64
+	for _, k := range keys {
+		n += sc.bucket(k).Exists(k)
+	}
+	return n
 }
 
 func (sc *ShardedCache) Increment(key string, val int64) (int64, error) {
@@ -112,7 +133,7 @@ func (sc *ShardedCache) IncrementFloat(key string, val float64) (float64, error)
 	return sc.bucket(key).IncrementFloat(key, val)
 }
 func (sc *ShardedCache) Decrement(key string, val int64) (int64, error) {
-	return sc.bucket(key).Increment(key, val)
+	return sc.bucket(key).Decrement(key, val)
 }
 
 func (sc *ShardedCache) DeleteExpired() {
@@ -127,39 +148,10 @@ func (sc *ShardedCache) Flush() {
 	}
 }
 
-type shardedJanitor struct {
-	Interval time.Duration
-	stop     chan bool
-}
-
-func (j *shardedJanitor) Run(sc *ShardedCache) {
-	j.stop = make(chan bool)
-	tick := time.Tick(j.Interval)
-	for {
-		select {
-		case <-tick:
-			sc.DeleteExpired()
-		case <-j.stop:
-			return
-		}
-	}
-}
-
-func stopShardedJanitor(sc *ShardedCache) {
-	sc.janitor.stop <- true
-}
-
-func runShardedJanitor(sc *ShardedCache, ci time.Duration) {
-	j := &shardedJanitor{
-		Interval: ci,
-	}
-	sc.janitor = j
-	go j.Run(sc)
-}
-
 func newShardedCache(n int, de time.Duration) *ShardedCache {
+	n = max(1, n)
 	sc := &ShardedCache{
-		m:  uint32(n - 1),
+		m:  uint32(n),
 		cs: make([]*Cache, n),
 	}
 	for i := 0; i < n; i++ {
@@ -178,8 +170,8 @@ func unexportedNewSharded(shards int, defaultExpiration, cleanupInterval time.Du
 	}
 	sc := newShardedCache(shards, defaultExpiration)
 	if cleanupInterval > 0 {
-		runShardedJanitor(sc, cleanupInterval)
-		runtime.SetFinalizer(sc, stopShardedJanitor)
+		sc.janitor = startJanitor(sc, cleanupInterval, (*ShardedCache).DeleteExpired)
+		runtime.AddCleanup(sc, (*janitor).close, sc.janitor)
 	}
 	return sc
 }

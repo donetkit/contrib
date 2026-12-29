@@ -2,47 +2,52 @@ package queue_stream
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"github.com/donetkit/contrib-log/glog"
-	"github.com/donetkit/contrib/utils/cache"
-	"github.com/go-redis/redis/v8"
-	"github.com/shirou/gopsutil/host"
 	"os"
-	"strconv"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/donetkit/contrib-log/glog"
+	"github.com/donetkit/contrib/utils/cache"
+	"github.com/redis/go-redis/v9"
 )
 
 type RedisStream struct {
-	ctx                         context.Context   // Context
-	DB                          int               // redis DB 默认为 0
-	key                         string            // 消息队列key
-	Topic                       string            // 消息队列主题
-	ThrowOnFailure              bool              // 失败时抛出异常。默认false
-	RetryTimesWhenSendFailed    int               // 发送消息失败时的重试次数。默认3次
-	RetryIntervalWhenSendFailed int               // 重试间隔。默认1000ms
-	count                       int64             // 数量
-	RetryInterval               int64             // 重新处理确认队列中死信的间隔。默认60s
-	MaxLength                   int64             // 最大队列长度。要保留的消息个数，超过则移除较老消息，非精确，实际上略大于该值，默认100万
-	MaxRetry                    int64             // 最大重试次数。超过该次数后，消息将被抛弃，默认10次
-	BlockTime                   int64             // 异步消费时的阻塞时间。默认15秒
-	StartId                     string            // 开始编号。独立消费时使用，消费组消费时不使用，默认0-0
-	Group                       string            // 消费者组。指定消费组后，不再使用独立消费。通过SetGroup可自动创建消费组
-	consumer                    string            // 消费者
-	client                      cache.ICache      // redis client
-	FromLastOffset              bool              // 首次消费时的消费策略  默认值false，表示从头部开始消费，等同于RocketMQ/Java版的CONSUME_FROM_FIRST_OFFSET  一个新的订阅组第一次启动从队列的最前位置开始消费，后续再启动接着上次消费的进度开始消费。
-	setGroupId                  int64             // 设置消费组Id
+	ctx                         context.Context // Context
+	DB                          int             // redis DB 默认为 0
+	key                         string          // 消息队列key
+	Topic                       string          // 消息队列主题
+	ThrowOnFailure              bool            // 失败时抛出异常。默认false
+	RetryTimesWhenSendFailed    int             // 发送消息失败时的重试次数。默认3次
+	RetryIntervalWhenSendFailed int             // 重试间隔。默认1000ms
+	nextRetry                   atomic.Int64
+	RetryInterval               int64        // 重新处理确认队列中死信的间隔。默认60s
+	MaxLength                   int64        // 最大队列长度。要保留的消息个数，超过则移除较老消息，非精确，实际上略大于该值，默认100万
+	MaxRetry                    int64        // 最大重试次数。超过该次数后，消息将被抛弃，默认10次
+	BlockTime                   int64        // 异步消费时的阻塞时间。默认15秒
+	StartId                     string       // 开始编号。独立消费时使用，消费组消费时不使用，默认0-0
+	Group                       string       // 消费者组。指定消费组后，不再使用独立消费。通过SetGroup可自动创建消费组
+	consumer                    string       // 消费者
+	client                      cache.ICache // redis client
+	FromLastOffset              bool         // 首次消费时的消费策略  默认值false，表示从头部开始消费，等同于RocketMQ/Java版的CONSUME_FROM_FIRST_OFFSET  一个新的订阅组第一次启动从队列的最前位置开始消费，后续再启动接着上次消费的进度开始消费。
+	groupMu                     sync.RWMutex
+	cursor                      chan struct{}
 	logger                      glog.ILoggerEntry // logger
 }
 
 func New(client cache.ICache, key string, logger glog.ILogger) *RedisStream {
-	info, _ := host.Info()
+	hostname, _ := os.Hostname()
+	if logger == nil {
+		logger = glog.New()
+	}
 	return &RedisStream{
+		cursor:                      make(chan struct{}, 1),
 		RetryTimesWhenSendFailed:    3,
 		RetryIntervalWhenSendFailed: 1000,
 		logger:                      logger.WithField("MQ-Redis-Stream", "MQ-Redis-Stream"),
-		consumer:                    fmt.Sprintf("%s@%d", info.Hostname, os.Getpid()),
+		consumer:                    fmt.Sprintf("%s@%d", hostname, os.Getpid()),
 		key:                         key,
 		Topic:                       key,
 		RetryInterval:               60,
@@ -68,33 +73,27 @@ func (r *RedisStream) IsEmpty() bool {
 
 // SetGroup 设置消费组。如果消费组不存在则创建
 func (r *RedisStream) SetGroup(group string) bool {
-	if len(group) == 0 {
+	if group == "" {
 		return false
 	}
+	r.groupMu.Lock()
+	defer r.groupMu.Unlock()
 	r.Group = group
+	return r.ensureGroup(group)
+}
 
-	keyCount := r.client.WithDB(r.DB).WithContext(r.ctx).Exists(r.key)
-	// 如果Stream不存在，则直接创建消费组，此时会创建Stream
-	if keyCount == 0 {
-		return r.GroupCreate(group)
-	}
+func (r *RedisStream) group() string {
+	r.groupMu.RLock()
+	defer r.groupMu.RUnlock()
+	return r.Group
+}
 
-	groups := r.GetGroups()
-	if groups == nil {
-		return r.GroupCreate(group)
+func (r *RedisStream) ensureGroup(group string) bool {
+	if group == "" {
+		return false
 	}
-	groupCreate := false
-	for _, g := range groups {
-		if g.Name == group {
-			groupCreate = true
-			break
-		}
-	}
-	if !groupCreate {
-		return r.GroupCreate(group)
-	}
-
-	return false
+	// XGROUP CREATE leaves an existing group's cursor untouched.
+	return r.GroupCreate(group)
 }
 
 // GetGroups 获取消费分组信息
@@ -110,6 +109,9 @@ func (r *RedisStream) GroupCreate(group string, startIds ...string) bool {
 		return false
 	}
 	startId := "0"
+	if r.FromLastOffset {
+		startId = "$"
+	}
 	if len(startIds) > 0 {
 		startId = startIds[0]
 	}
@@ -181,11 +183,7 @@ func (r *RedisStream) ReadGroup(group string, consumer string, count int64) []re
 	if len(group) == 0 {
 		return nil
 	}
-	if r.FromLastOffset && r.setGroupId == 0 && atomic.CompareAndSwapInt64(&r.setGroupId, 0, 1) {
-		r.GroupSetId(r.Group, "$")
-		atomic.AddInt64(&r.setGroupId, 1)
-	}
-	return r.client.WithDB(r.DB).WithContext(r.ctx).XReadGroup(r.key, group, consumer, count, 0)
+	return r.client.WithDB(r.DB).WithContext(r.ctx).XReadGroup(r.key, group, consumer, count, -1)
 }
 
 // ReadGroupBlock 消费组消费
@@ -197,23 +195,6 @@ func (r *RedisStream) ReadGroup(group string, consumer string, count int64) []re
 func (r *RedisStream) ReadGroupBlock(group string, consumer string, count int64, block int64, id ...string) []redis.XMessage {
 	if len(group) == 0 {
 		return nil
-	}
-
-	if r.FromLastOffset && r.setGroupId == 0 && atomic.CompareAndSwapInt64(&r.setGroupId, 0, 1) {
-		r.GroupSetId(r.Group, "$")
-		atomic.AddInt64(&r.setGroupId, 1)
-	}
-
-	arg := &redis.XReadGroupArgs{
-		Group:    group,
-		Consumer: consumer,
-		Count:    count,
-		Block:    time.Millisecond * time.Duration(block),
-		Streams:  []string{r.key, ">"},
-	}
-
-	if len(id) > 0 {
-		arg.Streams = []string{r.key, id[0]}
 	}
 
 	return r.client.WithDB(r.DB).WithContext(r.ctx).XReadGroup(r.key, group, consumer, count, block, id...)
@@ -236,8 +217,9 @@ func (r *RedisStream) GetConsumers(group string) []redis.XInfoConsumer {
 // Acknowledge 消费确认
 func (r *RedisStream) Acknowledge(keys ...string) int64 {
 	var rs int64
+	group := r.group()
 	for _, key := range keys {
-		rs += r.Ack(r.Group, key)
+		rs += r.Ack(group, key)
 	}
 	return rs
 }
@@ -248,24 +230,7 @@ func (r *RedisStream) Add(value interface{}, msgId ...string) string {
 		return "" //, errors.New("argument null exception error: value is null")
 	}
 
-	// 自动修剪超长部分，每1000次生产，修剪一次
-	if r.count <= 0 {
-		r.count = r.Count()
-	}
-	atomic.AddInt64(&r.count, 1)
-
-	var trim = false
-	if r.MaxLength > 0 {
-		if r.MaxLength < 1000 && r.count%r.MaxLength*2 == 0 {
-			r.count = r.Count() + 1
-			trim = true
-		}
-		if r.MaxLength > 1000 && r.count%1000 == 0 {
-			r.count = r.Count() + 1
-			trim = true
-		}
-	}
-
+	trim := r.MaxLength > 0
 	var id = ""
 	if len(msgId) > 0 {
 		id = msgId[0]
@@ -279,8 +244,8 @@ func (r *RedisStream) AddInternal(value interface{}, msgId string, trim bool, re
 		if id != "" || !retryOnFailed {
 			return id
 		}
-		if i < r.RetryTimesWhenSendFailed {
-			time.Sleep(time.Second * time.Duration(r.RetryIntervalWhenSendFailed))
+		if i+1 < r.RetryTimesWhenSendFailed {
+			time.Sleep(time.Millisecond * time.Duration(r.RetryIntervalWhenSendFailed))
 		}
 	}
 
@@ -292,61 +257,52 @@ func (r *RedisStream) Adds(values []interface{}) int {
 	if len(values) == 0 {
 		return 0
 	}
-	// 量少时直接插入，而不用管道
-	if len(values) <= 2 {
-		for _, value := range values {
-			r.Add(value)
-		}
-		return len(values)
-	}
-
-	// 自动修剪超长部分，每1000次生产，修剪一次
-	if r.count <= 0 {
-		r.count = r.Count()
-	}
-
-	var trim = false
-	if r.MaxLength > 0 && r.count > 0 && r.count%1000 == 0 {
-		r.count = r.Count() + 1
-		trim = true
-	}
-
-	// 开启管道
 	pipe := r.client.WithDB(r.DB).WithContext(r.ctx).Pipeline()
-	for _, item := range values {
-		atomic.AddInt64(&r.count, 1)
-		r.AddInternal(item, "", trim, false)
-		trim = false
+	cmds := make([]*redis.StringCmd, 0, len(values))
+	for _, v := range values {
+		if v == nil {
+			continue
+		}
+		value, ok := v.(string)
+		if !ok {
+			b, err := json.Marshal(v)
+			if err != nil {
+				continue
+			}
+			value = string(b)
+		}
+		arg := &redis.XAddArgs{Stream: r.key, Values: map[string]any{r.key: value}}
+		if r.MaxLength > 0 {
+			arg.MaxLen = r.MaxLength
+			arg.Approx = true
+		}
+		cmds = append(cmds, pipe.XAdd(r.ctx, arg))
 	}
-	cmder, _ := pipe.Exec(r.ctx)
-
-	perm, err := cmder[0].(*redis.StringCmd).Result()
-	if err == redis.Nil {
-
+	if len(cmds) == 0 {
+		return 0
 	}
-	if r.logger != nil {
-		r.logger.Debug("从redis中获取到的值：", perm)
+	if _, err := pipe.Exec(r.ctx); err != nil && r.logger != nil {
+		r.logger.Error(err)
 	}
-
-	return len(values)
-
+	n := 0
+	for _, cmd := range cmds {
+		if cmd.Err() == nil && cmd.Val() != "" {
+			n++
+		}
+	}
+	return n
 }
 
 // Take 批量消费获取，前移指针StartId
 func (r *RedisStream) Take(count int64) []redis.XMessage {
-	var group = r.Group
-	var rs []redis.XMessage
-	if !(len(group) == 0) {
-		r.RetryAck()
-		rs = r.ReadGroup(group, r.consumer, count)
-	} else {
-		rs = r.Read(r.StartId, count)
+	group := r.group()
+	if group != "" {
+		if rows, _ := r.retryAck(group, count); len(rows) > 0 {
+			return rows
+		}
+		return r.ReadGroup(group, r.consumer, count)
 	}
-
-	if len(group) == 0 && len(rs) > 0 {
-		r.SetNextId(rs[len(rs)-1].ID)
-	}
-	return rs
+	return r.takeStandalone(r.ctx, count, -1)
 }
 
 // TakeOne 消费获取一个
@@ -356,81 +312,78 @@ func (r *RedisStream) TakeOne() []redis.XMessage {
 
 // TakeOneBlock 异步消费获取一个
 func (r *RedisStream) TakeOneBlock(ctx context.Context, timeout int64) []redis.XMessage {
-	return r.TakeMessageBlock(1, timeout)
+	return r.takeMessageBlock(ctx, 1, timeout)
 }
 
 func (r *RedisStream) SetNextId(id string) {
+	r.cursor <- struct{}{}
+	defer func() { <-r.cursor }()
 	r.StartId = id
 }
 
-var _nextRetry time.Time
-
-// RetryAck 处理未确认的死信，重新放入队列
+// RetryAck reassigns stale entries to this consumer and reports successful claims.
 func (r *RedisStream) RetryAck() int {
-	var count = 0
-	var now = time.Now()
-	// 一定间隔处理当前key死信
-	if _nextRetry.UnixMilli() < now.UnixMilli() {
-		_nextRetry = now.Add(time.Duration(r.RetryInterval) * time.Second)
-		var retry = time.Duration(r.RetryInterval*1000) * time.Millisecond
-		// 拿到死信，重新放入队列
-		id := ""
-		for {
-			var listXPendingExt = r.Pending(r.Group, id, "", 100)
-			if len(listXPendingExt) == 0 {
-				break
-			}
-			for _, xPendingExt := range listXPendingExt {
-				if xPendingExt.Idle >= retry {
-					if xPendingExt.RetryCount > r.MaxRetry {
-						if r.logger != nil {
-							r.logger.Debug(fmt.Sprintf("%s 删除多次失败死信：%v", r.Group, xPendingExt))
-						}
-						//Delete(item.Id);
-						r.Claim(r.Group, r.consumer, xPendingExt.ID, r.RetryInterval*1000)
-						r.Ack(r.Group, xPendingExt.ID)
+	_, n := r.retryAck(r.group(), 0)
+	return n
+}
 
-					} else {
-						if r.logger != nil {
-							r.logger.Debug(fmt.Sprintf("%s 定时回滚：%v", r.Group, xPendingExt))
-						}
-						r.Claim(r.Group, r.consumer, xPendingExt.ID, r.RetryInterval*1000)
-						count++
-					}
+// XREADGROUP with ">" never returns previously delivered entries. Return
+// XCLAIM's result directly to readers instead of waiting for a new message.
+func (r *RedisStream) retryAck(group string, limit int64) ([]redis.XMessage, int) {
+	if group == "" {
+		return nil, 0
+	}
+	now := time.Now()
+	prev := r.nextRetry.Load()
+	retry := time.Duration(r.RetryInterval) * time.Second
+	if prev > now.UnixMilli() || !r.nextRetry.CompareAndSwap(prev, now.Add(retry).UnixMilli()) {
+		return nil, 0
+	}
+	var rows []redis.XMessage
+	n := 0
+	start := "-"
+	for {
+		pending := r.Pending(group, start, "+", 100)
+		for _, entry := range pending {
+			if entry.Idle < retry {
+				continue
+			}
+			claimed := r.Claim(group, r.consumer, entry.ID, retry.Milliseconds())
+			if len(claimed) == 0 {
+				continue
+			}
+			if entry.RetryCount > r.MaxRetry {
+				r.Ack(group, entry.ID)
+				continue
+			}
+			n += len(claimed)
+			if limit > 0 {
+				rows = append(rows, claimed...)
+				if int64(len(rows)) >= limit {
+					// A later read should drain remaining stale entries without a full retry delay.
+					r.nextRetry.Store(0)
+					return rows, n
 				}
-
 			}
-
-			// 下一个开始id
-			id = listXPendingExt[len(listXPendingExt)-1].ID
-			var p = strings.Index(id, "-")
-			if p > 0 {
-				nid, err := strconv.ParseInt(id[:p], 10, 64)
-				if err == nil {
-					id = fmt.Sprintf("%d-0", nid+1)
-				}
-			}
-
 		}
-		// 清理历史消费者
-		consumers := r.GetConsumers(r.Group)
-		for _, item := range consumers {
-			if item.Pending == 0 && item.Idle > 3600_000 {
-				if r.logger != nil {
-					r.logger.Debug(fmt.Sprintf("%s 删除空闲消费者：%v", r.Group, item))
-				}
-				r.GroupDeleteConsumer(r.Group, item.Name)
-			}
+		if len(pending) < 100 {
+			break
+		}
+		start = "(" + pending[len(pending)-1].ID
+	}
+	for _, item := range r.GetConsumers(group) {
+		if item.Pending == 0 && item.Idle > time.Hour {
+			r.GroupDeleteConsumer(group, item.Name)
 		}
 	}
-	return count
+	return rows, n
 }
 
 // Read 原始独立消费
 // startId 开始编号 特殊的$，表示接收从阻塞那一刻开始添加到流的消息
 // count 消息个数
 func (r *RedisStream) Read(startId string, count int64) []redis.XMessage {
-	return r.client.WithDB(r.DB).WithContext(r.ctx).XRead(r.key, startId, count, 0)
+	return r.client.WithDB(r.DB).WithContext(r.ctx).XRead(r.key, startId, count, -1)
 }
 
 // ReadBlock 原始独立消费
@@ -469,86 +422,76 @@ func (r *RedisStream) Ack(group string, id string) int64 {
 
 // TakeMessageBlock 异步消费获取一个 timeout 超时时间，默认0秒永远阻塞
 func (r *RedisStream) TakeMessageBlock(count int64, timeout int64) []redis.XMessage {
-	var group = r.Group
-	if r.FromLastOffset && r.setGroupId == 0 && atomic.CompareAndSwapInt64(&r.setGroupId, 0, 1) {
-		r.GroupSetId(r.Group, "$")
-		atomic.AddInt64(&r.setGroupId, 1)
-	}
-
-	if !(len(group) == 0) {
-		r.RetryAck()
-	}
-
-	var rs []redis.XMessage
-	var block = timeout * 1000
-	if !(len(group) == 0) {
-		rs = r.ReadGroupBlock(group, r.consumer, count, block, ">")
-	} else {
-		rs = r.ReadBlock(r.StartId, count, block)
-	}
-
-	if len(rs) == 0 {
-		// id为>时，消费从未传递给消费者的消息
-		// id为$时，消费从从阻塞开始新收到的消息
-		// id为0时，消费当前消费者的历史待处理消息，包括自己未ACK和从其它消费者抢来的消息
-		// 使用消费组时，如果拿不到消息，则尝试消费抢过来的历史消息
-		if !(len(group) == 0) {
-			rs = r.ReadGroupBlock(group, r.consumer, count, 3_000, "0")
-			if len(rs) == 0 {
-				return nil
-			}
-			for _, val := range rs {
-				if r.logger != nil {
-					r.logger.Debug(fmt.Sprintf("%s 处理历史：%s", r.Group, val.ID))
-				}
-			}
-			return rs
-		}
-	}
-	// 全局消费（非消费组）时，更新编号
-	if len(group) == 0 && len(rs) > 0 {
-		r.SetNextId(rs[len(rs)-1].ID)
-	}
-	return rs
+	return r.takeMessageBlock(r.ctx, count, timeout)
 }
 
-// ConsumeBlock 队列消费大循环，处理消息后自动确认
-// ctx context.Context
-// OnMessage msg 消费消息信息 returns 返回True确认消费Acknowledge 返回False不确认消费Acknowledge 等待二次消费
-func (r *RedisStream) ConsumeBlock(ctx context.Context, OnMessage func(msg []redis.XMessage) bool) {
+func (r *RedisStream) takeMessageBlock(ctx context.Context, count, timeout int64) []redis.XMessage {
+	return r.takeForGroup(ctx, r.group(), count, timeout)
+}
+
+// Keep reading and advancing the standalone cursor in one critical section.
+func (r *RedisStream) takeStandalone(ctx context.Context, count, block int64) []redis.XMessage {
+	select {
+	case r.cursor <- struct{}{}:
+		defer func() { <-r.cursor }()
+	case <-ctx.Done():
+		return nil
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	rows := r.client.WithDB(r.DB).WithContext(ctx).XRead(r.key, r.StartId, count, block)
+	if len(rows) > 0 {
+		r.StartId = rows[len(rows)-1].ID
+	}
+	return rows
+}
+
+func (r *RedisStream) takeForGroup(ctx context.Context, group string, count, timeout int64) []redis.XMessage {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if group == "" {
+		return r.takeStandalone(ctx, count, timeout*1000)
+	}
+	if rows, _ := r.retryAck(group, count); len(rows) > 0 {
+		return rows
+	}
+	client := r.client.WithDB(r.DB).WithContext(ctx)
+	rows := client.XReadGroup(r.key, group, r.consumer, count, timeout*1000, ">")
+	if len(rows) == 0 && ctx.Err() == nil {
+		// Read the current consumer's pending entries without another blocking wait.
+		rows = client.XReadGroup(r.key, group, r.consumer, count, -1, "0")
+	}
+	return rows
+}
+
+// ConsumeBlock captures the subscription once so an acknowledgement always
+// goes to the same group as the read.
+func (r *RedisStream) ConsumeBlock(ctx context.Context, onMessage func([]redis.XMessage) bool) {
+	group, timeout := r.group(), r.BlockTime
 	go func() {
-		// 自动创建消费组
-		r.SetGroup(r.Group)
-		// 主题
-		//var topic = r.key
-		// 超时时间，用于阻塞等待
-		var timeout = r.BlockTime
-
-		for {
-			select {
-			case <-ctx.Done():
-				return // 退出了...
-			default:
-				// 异步阻塞消费
-				mqMsg := r.TakeMessageBlock(1, timeout)
-				if len(mqMsg) == 0 { // 没有消息，歇一会
-					time.Sleep(time.Millisecond * 1000)
-					continue
+		if ctx.Err() != nil {
+			return
+		}
+		r.ensureGroup(group)
+		for ctx.Err() == nil {
+			rows := r.takeForGroup(ctx, group, 1, timeout)
+			if len(rows) == 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
 				}
-
-				// 处理消息
-				result := OnMessage(mqMsg)
-				if result {
-					// 确认消息
-					for _, msg := range mqMsg {
-						r.Acknowledge(msg.ID)
-					}
+				continue
+			}
+			if onMessage(rows) && group != "" {
+				for _, msg := range rows {
+					r.Ack(group, msg.ID)
 				}
 			}
-
 		}
 	}()
-
 }
 
 // Delete 删除指定消息

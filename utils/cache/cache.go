@@ -2,50 +2,38 @@ package cache
 
 import (
 	"context"
-	"github.com/go-redis/redis/v8"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
-//type ICache interface {
-//	WithDB(db int) ICache
-//	WithContext(ctx context.Context) ICache
-//	Get(string) interface{}
-//	GetString(string) (string, error)
-//	Set(string, interface{}, time.Duration) error
-//	IsExist(string) bool
-//	Delete(string) (int64, error)
-//	Increment(string, int64) (int64, error)
-//	IncrementFloat(string, float64) (float64, error)
-//	Decrement(string, int64) (int64, error)
-//	Flush()
-//}
-
-type IMemoryCache interface {
-	WithDB(db int) ICache
-	WithContext(ctx context.Context) ICache
-	Get(string) interface{}
+// Store is the common key-value API for memory and Redis.
+type Store interface {
+	Get(string) any
 	GetString(string) (string, error)
-	Set(string, interface{}, time.Duration) error
+	Set(string, any, time.Duration) error
+	SetEX(string, any, time.Duration) error
+	SetNX(string, any, time.Duration) bool
 	IsExist(string) bool
-	Delete(string) (int64, error)
+	Exists(...string) int64
+	Delete(...string) int64
 	Increment(string, int64) (int64, error)
 	IncrementFloat(string, float64) (float64, error)
 	Decrement(string, int64) (int64, error)
 	Flush()
 }
 
+type IMemoryCache interface {
+	Store
+	WithDB(int) IMemoryCache
+	WithContext(context.Context) IMemoryCache
+}
+
+// ICache includes Redis-specific collections, streams, locks and pipelines.
 type ICache interface {
-	WithDB(db int) ICache
-	WithContext(ctx context.Context) ICache
-	Get(string) interface{}
-	GetString(string) (string, error)
-
-	Set(string, interface{}, time.Duration) error
-	SetEX(key string, val interface{}, timeout time.Duration) error
-
-	IsExist(string) bool
-	Delete(key ...string) int64
-
+	Store
+	WithDB(int) ICache
+	WithContext(context.Context) ICache
 	LPush(string, ...interface{}) int64
 	RPop(string) string
 
@@ -53,7 +41,6 @@ type ICache interface {
 	RPopLPush(source string, destination string) string
 	LRem(key string, count int64, value interface{}) int64
 	Scan(cursor uint64, match string, count int64) ([]string, uint64)
-	SetNX(key string, value interface{}, expiration time.Duration) bool
 	LRange(key string, start int64, stop int64) []string
 
 	XRead(key string, startId string, count int64, block int64) []redis.XMessage
@@ -63,18 +50,11 @@ type ICache interface {
 	GetLock(string, time.Duration, time.Duration) (string, error)
 	ReleaseLock(string, string) bool
 
-	Increment(string, int64) (int64, error)
-	IncrementFloat(string, float64) (float64, error)
-	Decrement(string, int64) (int64, error)
-
-	Flush()
-
 	ZAdd(key string, score float64, value ...interface{}) int64
 	ZRangeByScore(key string, min int64, max int64, offset int64, count int64) []string
 	ZRem(key string, value ...interface{}) int64
 
 	XLen(key string) int64
-	Exists(keys ...string) int64
 	XInfoGroups(key string) []redis.XInfoGroup
 	XGroupCreateMkStream(key string, group string, start string) string
 	XGroupDestroy(key string, group string) int64

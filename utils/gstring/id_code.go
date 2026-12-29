@@ -3,146 +3,81 @@ package gstring
 // https://github.com/Zoelov/IDToCode
 
 import (
-	"container/list"
 	"errors"
-	"fmt"
 	"math"
 	"strconv"
+	"strings"
 )
 
-var baseCodeStr = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+const baseCodeStr = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
-// GenCodeBase34 -- 将id转换成6位长度的code
+// GenCodeBase34 encodes the full uint64 range with a minimum of six digits.
 func GenCodeBase34(id uint64) []byte {
-	num := id
-	mod := uint64(0)
-	l := list.New()
-
-	baseCodeByte := []byte(baseCodeStr)
-
-	for num != 0 {
-		mod = num % 34
-		num = num / 34
-
-		l.PushFront(baseCodeByte[int(mod)])
+	var buf [13]byte
+	i := len(buf)
+	for id != 0 || i > len(buf)-6 {
+		i--
+		buf[i] = baseCodeStr[id%34]
+		id /= 34
 	}
-
-	listLen := l.Len()
-
-	var res []byte
-	if listLen >= 6 {
-		res = make([]byte, 0, listLen)
-		for i := l.Front(); i != nil; i = i.Next() {
-			res = append(res, i.Value.(byte))
-		}
-	} else {
-		res = make([]byte, 0, 6)
-		for i := 0; i < 6; i++ {
-			if i < 6-listLen {
-				res = append(res, baseCodeByte[0])
-			} else {
-				res = append(res, l.Front().Value.(byte))
-				l.Remove(l.Front())
-			}
-		}
-	}
-
-	return res
+	return buf[i:]
 }
 
-// CodeToIDBase34 -- 将code逆向转换成原始id
-func CodeToIDBase34(idByte []byte) (uint64, error) {
-	baseCodeByte := []byte(baseCodeStr)
-	baseMap := make(map[byte]int)
-	for i, v := range baseCodeByte {
-		baseMap[v] = i
+func CodeToIDBase34(code []byte) (uint64, error) {
+	if len(code) == 0 {
+		return 0, errors.New("empty code")
 	}
-
-	if idByte == nil || len(idByte) == 0 {
-		return 0, errors.New("param id nil or empyt")
-	}
-
-	var res uint64
-	var r uint64
-
-	for i := len(idByte) - 1; i >= 0; i-- {
-		v, ok := baseMap[idByte[i]]
-		if !ok {
-			return 0, errors.New("param contain illegle character")
+	var result uint64
+	for _, b := range code {
+		digit := strings.IndexByte(baseCodeStr, b)
+		if digit < 0 {
+			return 0, errors.New("invalid base34 digit")
 		}
-
-		var b uint64 = 1
-		for j := uint64(0); j < r; j++ {
-			b *= 34
+		if result > (math.MaxUint64-uint64(digit))/34 {
+			return 0, errors.New("base34 value overflows uint64")
 		}
-
-		res += b * uint64(v)
-		r++
+		result = result*34 + uint64(digit)
 	}
-
-	return res, nil
+	return result, nil
 }
 
-// Reverse 字符串翻转
+// Reverse reverses decimal digits and returns x if the result overflows.
 func Reverse(x int64) int64 {
-	result := ""
-	abs := int(math.Abs(float64(x)))
-	str := strconv.Itoa(abs)
-	for i := len(str) - 1; i >= 0; i-- {
-		result = result + string(str[i])
-	}
-
+	digits := []byte(strconv.FormatInt(x, 10))
+	left := 0
 	if x < 0 {
-		result = "-" + result
+		left = 1
 	}
-
-	resultInt, err := strconv.Atoi(result)
-	if err != nil || resultInt == 0 {
+	for right := len(digits) - 1; left < right; left, right = left+1, right-1 {
+		digits[left], digits[right] = digits[right], digits[left]
+	}
+	n, err := strconv.ParseInt(string(digits), 10, 64)
+	if err != nil {
 		return x
 	}
-
-	return int64(resultInt)
+	return n
 }
 
-// GenCodeReverse 将id转换成n位长度的code
+// Legacy codes are at most 13 digits. A 14-digit, zero-padded direct
+// encoding preserves IDs that lose digits on decimal reversal.
+const directWidth = 14
+
 func GenCodeReverse(id int64) string {
-	code := GenCodeBase34(uint64(Reverse(id)))
-	return string(code)
+	reversed := Reverse(id)
+	if Reverse(reversed) == id && (id == 0 || id%10 != 0) {
+		return string(GenCodeBase34(uint64(reversed)))
+	}
+	digits := string(GenCodeBase34(uint64(id)))
+	return strings.Repeat("0", directWidth-len(digits)) + digits
 }
 
-// CodeToIDReverse -- 将code逆向转换成原始id
 func CodeToIDReverse(code string) (int64, error) {
-	if len(code) == 0 {
-		return 0, fmt.Errorf("code is not empty")
+	n, err := CodeToIDBase34([]byte(code))
+	if err != nil {
+		return 0, err
 	}
-	id := []byte(code)
-	baseCodeByte := []byte(baseCodeStr)
-	baseMap := make(map[byte]int)
-	for i, v := range baseCodeByte {
-		baseMap[v] = i
+	if len(code) == directWidth && code[0] == '0' {
+		return int64(n), nil
 	}
-
-	if id == nil || len(id) == 0 {
-		return 0, errors.New("param id nil or empyt")
-	}
-
-	var res int64
-	var r int64
-
-	for i := len(id) - 1; i >= 0; i-- {
-		v, ok := baseMap[id[i]]
-		if !ok {
-			return 0, errors.New("param contain illegle character")
-		}
-
-		var b int64 = 1
-		for j := int64(0); j < r; j++ {
-			b *= 34
-		}
-
-		res += b * int64(v)
-		r++
-	}
-	res = Reverse(res)
-	return res, nil
+	return Reverse(int64(n)), nil
 }

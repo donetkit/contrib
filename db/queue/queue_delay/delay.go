@@ -3,9 +3,11 @@ package queue_delay
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	"github.com/donetkit/contrib/utils/cache"
-	"time"
 )
 
 type RedisDelayQueue struct {
@@ -23,6 +25,9 @@ type RedisDelayQueue struct {
 }
 
 func New(client cache.ICache, key string, logger glog.ILogger) *RedisDelayQueue {
+	if logger == nil {
+		logger = glog.New()
+	}
 	return &RedisDelayQueue{
 		RetryTimesWhenSendFailed:    3,
 		RetryIntervalWhenSendFailed: 1000,
@@ -38,7 +43,11 @@ func New(client cache.ICache, key string, logger glog.ILogger) *RedisDelayQueue 
 
 // Count 个数
 func (r *RedisDelayQueue) Count() int64 {
-	return 0
+	client := r.client.WithDB(r.DB).WithContext(r.ctx)
+	if z, ok := client.(interface{ ZCard(string) int64 }); ok {
+		return z.ZCard(r.key)
+	}
+	return int64(len(client.ZRangeByScore(r.key, 0, 1<<63-1, 0, 0)))
 }
 
 // IsEmpty 集合是否为空
@@ -63,7 +72,7 @@ func (r *RedisDelayQueue) Add(value interface{}, delay int64) int64 {
 
 		r.logger.Debug(fmt.Sprintf("发布到队列[%s]失败！", r.Topic))
 
-		if i < r.RetryTimesWhenSendFailed {
+		if i+1 < r.RetryTimesWhenSendFailed {
 			time.Sleep(time.Duration(r.RetryIntervalWhenSendFailed) * time.Millisecond)
 		}
 	}
@@ -82,14 +91,14 @@ func (r *RedisDelayQueue) Adds(values ...interface{}) int64 {
 	var rs int64
 	for i := 0; i < r.RetryTimesWhenSendFailed; i++ {
 		// 添加到有序集合的成员数量，不包括已经存在更新分数的成员
-		rs = r.client.WithDB(r.DB).WithContext(r.ctx).ZAdd(r.key, float64(target), values)
+		rs = r.client.WithDB(r.DB).WithContext(r.ctx).ZAdd(r.key, float64(target), values...)
 		if rs >= 0 {
 			return rs
 		}
 
 		r.logger.Debug(fmt.Sprintf("发布到队列[%s]失败！", r.Topic))
 
-		if i < r.RetryTimesWhenSendFailed {
+		if i+1 < r.RetryTimesWhenSendFailed {
 			time.Sleep(time.Duration(r.RetryIntervalWhenSendFailed) * time.Millisecond)
 		}
 	}
@@ -102,61 +111,47 @@ func (r *RedisDelayQueue) Remove(value ...interface{}) int64 {
 	return r.client.WithDB(r.DB).WithContext(r.ctx).ZRem(r.key, value...)
 }
 
-// TakeOne
-// timeout 超时时间，默认0秒永远阻塞；负数表示直接返回，不阻塞。获取一个
+// TakeOne removes one due message. Zero or no timeout waits indefinitely,
+// a negative timeout polls once, and a positive timeout is in seconds.
 func (r *RedisDelayQueue) TakeOne(timeout ...int64) string {
-	var timeOut int64 = 60
-
-	if len(timeout) > 0 {
-		timeOut = timeout[0]
-	}
-
-	for {
-		var score = time.Now().Unix()
-
-		rs := r.client.WithDB(r.DB).WithContext(r.ctx).ZRangeByScore(r.key, 0, score, 0, 1)
-		if len(rs) > 0 && r.TryPop(rs[0]) {
-			return rs[0]
-		}
-		// 是否需要等待
-		if timeOut <= 0 {
-			break
-		}
-		time.Sleep(time.Second * 1)
-		timeOut--
-	}
-	return ""
+	return r.waitOne(r.ctx, true, timeout)
 }
 
-// TakeOneBlock
-// timeout 超时时间，默认0秒永远阻塞；负数表示直接返回，不阻塞。异步获取一个
+// TakeOneBlock leaves the due message in the queue until Acknowledge.
 func (r *RedisDelayQueue) TakeOneBlock(ctx context.Context, timeout ...int64) string {
-	var timeOut int64 = 60
+	return r.waitOne(ctx, false, timeout)
+}
 
+func (r *RedisDelayQueue) waitOne(ctx context.Context, remove bool, timeout []int64) string {
+	var seconds int64
 	if len(timeout) > 0 {
-		timeOut = timeout[0]
+		seconds = timeout[0]
 	}
-
-	for {
-		var score = time.Now().Unix()
-
-		rs := r.client.WithDB(r.DB).WithContext(r.ctx).ZRangeByScore(r.key, 0, score, 0, 1)
-		if len(rs) > 0 {
-			return rs[0]
+	deadline := time.Now().Add(time.Duration(seconds) * time.Second)
+	client := r.client.WithDB(r.DB).WithContext(ctx)
+	for ctx.Err() == nil {
+		rows := client.ZRangeByScore(r.key, 0, time.Now().Unix(), 0, 1)
+		if len(rows) > 0 && (!remove || client.ZRem(r.key, rows[0]) > 0) {
+			return rows[0]
 		}
-		// 是否需要等待
-		if timeOut <= 0 {
+		if seconds < 0 {
 			break
 		}
-		time.Sleep(time.Second * 1)
-		timeOut--
+		wait := time.Second
+		if seconds > 0 {
+			wait = min(wait, time.Until(deadline))
+			if wait <= 0 {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(wait):
+		}
 	}
 	return ""
 }
-
-//func (r *RedisDelayQueue) TakeOneBlock(timeout ...int64) {
-//
-//}
 
 // Take 获取一批
 func (r *RedisDelayQueue) Take(count int64) []string {
@@ -165,7 +160,7 @@ func (r *RedisDelayQueue) Take(count int64) []string {
 	}
 	var score = time.Now().Unix()
 
-	rs := r.client.WithDB(r.DB).WithContext(r.ctx).ZRangeByScore(r.key, 0, score, 0, 1)
+	rs := r.client.WithDB(r.DB).WithContext(r.ctx).ZRangeByScore(r.key, 0, score, 0, count)
 	if len(rs) <= 0 {
 		return nil
 	}
@@ -187,37 +182,48 @@ func (r *RedisDelayQueue) TryPop(value interface{}) bool {
 
 // Acknowledge 确认删除
 func (r *RedisDelayQueue) Acknowledge(keys ...string) int64 {
-	return -1
+	if len(keys) == 0 {
+		return 0
+	}
+	values := make([]any, len(keys))
+	for i, key := range keys {
+		values[i] = key
+	}
+	return r.Remove(values...)
 }
 
+// TransferAsync moves messages from a <topic>:Delay sorted set to its main list.
 func (r *RedisDelayQueue) TransferAsync(ctx context.Context) {
+	dest, ok := strings.CutSuffix(r.key, ":Delay")
+	if !ok || dest == "" {
+		r.logger.Error("delay transfer requires a <topic>:Delay key")
+		return
+	}
+	client := r.client.WithDB(r.DB).WithContext(ctx)
+	mover, ok := client.(interface {
+		TransferDue(string, string, int64) (int64, error)
+	})
+	if !ok {
+		r.logger.Error("cache does not support atomic delay transfer")
+		return
+	}
+	interval := time.Duration(max(r.TransferInterval, 1)) * time.Second
 	go func() {
-		for {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			n, err := mover.TransferDue(r.key, dest, time.Now().Unix())
+			if err != nil && ctx.Err() == nil {
+				r.logger.Error(err)
+			}
+			if n == 100 && err == nil {
+				continue
+			}
 			select {
 			case <-ctx.Done():
-				return // 退出了...
-			default:
-				var score = time.Now().Unix()
-				rs := r.client.WithDB(r.DB).WithContext(r.ctx).ZRangeByScore(r.key, 0, score, 0, 10)
-				if len(rs) > 0 {
-					// 逐个删除，多线程争夺可能失败
-					var arr []string
-					for _, item := range rs {
-						if r.Remove(item) > 0 {
-							arr = append(arr, item)
-						}
-					}
-					// 转移消息
-					if len(arr) > 0 {
-						r.Adds(arr)
-					}
-
-				} else {
-					// 没有消息，歇一会
-					time.Sleep(time.Duration(r.TransferInterval) * time.Second)
-				}
+				return
+			case <-ticker.C:
 			}
-
 		}
 	}()
 }

@@ -1,15 +1,17 @@
 package gorm
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"strings"
+
 	"github.com/donetkit/contrib/db/db_sql"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	semconv "go.opentelemetry.io/otel/semconv/v1.10.0"
 	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
-	"strings"
 )
 
 var dbRowsAffected = attribute.Key("db.rows_affected")
@@ -67,6 +69,13 @@ func (p *Config) Initialize(db *gorm.DB) (err error) {
 	return firstErr
 }
 
+type spanKey struct{}
+type activeSpan struct {
+	parent    context.Context
+	span      trace.Span
+	statement *gorm.Statement
+}
+
 func (p *Config) before(operation string) gormHookFunc {
 	return func(tx *gorm.DB) {
 		if p.TracerServer == nil {
@@ -78,7 +87,9 @@ func (p *Config) before(operation string) gormHookFunc {
 		}
 		spanName := p.spanName(tx, strings.ToLower(operation))
 		spanName = fmt.Sprintf("db:gorm:%s", spanName)
-		tx.Statement.Context, _ = p.TracerServer.Tracer.Start(tx.Statement.Context, spanName, trace.WithSpanKind(trace.SpanKindClient))
+		parent := tx.Statement.Context
+		ctx, child := p.TracerServer.Tracer.Start(parent, spanName, trace.WithSpanKind(trace.SpanKindClient))
+		tx.Statement.Context = context.WithValue(ctx, spanKey{}, activeSpan{parent, child, tx.Statement})
 	}
 }
 
@@ -87,11 +98,16 @@ func (p *Config) after(operation string) gormHookFunc {
 		if p.TracerServer == nil {
 			return
 		}
-		span := trace.SpanFromContext(tx.Statement.Context)
+		active, ok := tx.Statement.Context.Value(spanKey{}).(activeSpan)
+		if !ok || active.statement != tx.Statement {
+			return
+		}
+		tx.Statement.Context = active.parent
+		span := active.span
+		defer span.End()
 		if !span.IsRecording() {
 			return
 		}
-		defer span.End()
 		if tx.Error != nil {
 			span.SetStatus(codes.Error, tx.Error.Error())
 		}
@@ -100,14 +116,10 @@ func (p *Config) after(operation string) gormHookFunc {
 		if sys := dbSystem(tx); sys.Valid() {
 			attrs = append(attrs, sys)
 		}
-		vars := tx.Statement.Vars
-		if p.ExcludeQueryVars {
-			vars = make([]interface{}, len(tx.Statement.Vars))
-			for i := 0; i < len(vars); i++ {
-				vars[i] = "?"
-			}
+		query := tx.Statement.SQL.String()
+		if !p.ExcludeQueryVars {
+			query = tx.Dialector.Explain(query, tx.Statement.Vars...)
 		}
-		query := tx.Dialector.Explain(tx.Statement.SQL.String(), vars...)
 		attrs = append(attrs, semconv.DBStatementKey.String(p.formatQuery(query)))
 		if tx.Statement.Table != "" {
 			attrs = append(attrs, semconv.DBSQLTableKey.String(tx.Statement.Table))

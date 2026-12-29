@@ -2,6 +2,7 @@ package memory
 
 import (
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -24,6 +25,6 @@ func (i *item) IsExist() bool {
 }
 
 type janitor struct {
-	Interval time.Duration
-	stop     chan bool
+	stop chan struct{}
+	once sync.Once
 }

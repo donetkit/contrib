@@ -4,6 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	"github.com/donetkit/contrib/pkg/discovery"
 	server2 "github.com/donetkit/contrib/server"
@@ -13,14 +20,12 @@ import (
 	"github.com/donetkit/contrib/utils/files"
 	"github.com/donetkit/contrib/utils/gtime"
 	chost "github.com/donetkit/contrib/utils/host"
-	"github.com/shirou/gopsutil/host"
-	"net/http"
-	"os"
-	"strconv"
-	"time"
+	"github.com/shirou/gopsutil/v4/host"
 )
 
 type Server struct {
+	shutdownOnce    sync.Once
+	stopOnce        sync.Once
 	exit            chan struct{}
 	Ctx             context.Context
 	Tracer          *tracer.Server
@@ -29,7 +34,7 @@ type Server struct {
 	Host            string
 	Port            int
 	handler         http.Handler
-	httpServer      http.Server
+	httpServer      *http.Server
 	clientDiscovery discovery.Discovery
 	readTimeout     time.Duration
 	writerTimeout   time.Duration
@@ -44,6 +49,7 @@ type Server struct {
 func New(opts ...Option) *Server {
 	var server = &Server{
 		exit:           make(chan struct{}),
+		httpServer:     &http.Server{},
 		Ctx:            context.Background(),
 		ServiceName:    "demo",
 		Host:           chost.GetOutBoundIp(),
@@ -118,27 +124,32 @@ func (s *Server) AddHandler(handler http.Handler) *Server {
 }
 
 func (s *Server) Run() {
-	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
-	s.httpServer = http.Server{
-		Addr:           addr,
-		Handler:        s.handler,
-		ReadTimeout:    s.readTimeout,
-		WriteTimeout:   s.writerTimeout,
-		MaxHeaderBytes: s.maxHeaderBytes,
+	addr := net.JoinHostPort(s.Host, strconv.Itoa(s.Port))
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		s.Logger.Error(err)
+		return
+	}
+	s.httpServer.Addr = addr
+	s.httpServer.Handler = s.handler
+	s.httpServer.ReadTimeout = s.readTimeout
+	s.httpServer.WriteTimeout = s.writerTimeout
+	s.httpServer.MaxHeaderBytes = s.maxHeaderBytes
+	if s.httpServer.ReadHeaderTimeout == 0 {
+		s.httpServer.ReadHeaderTimeout = 10 * time.Second
+		if s.readTimeout > 0 {
+			s.httpServer.ReadHeaderTimeout = min(s.readTimeout, s.httpServer.ReadHeaderTimeout)
+		}
 	}
 	go func() {
-		if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return
+		if err := s.httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.Logger.Error(err)
 		}
+		s.Shutdown()
 	}()
 	s.registerDiscovery()
 	s.printLog()
-	systemsignal.HookSignals(s)
-	//s.awaitSignal()
-	select {
-	case _ = <-s.exit:
-		os.Exit(0)
-	}
+	s.StopNotify(systemsignal.Wait(s.exit))
 }
 
 func (s *Server) SetRunMode(mode string) {
@@ -146,15 +157,19 @@ func (s *Server) SetRunMode(mode string) {
 }
 
 func (s *Server) StopNotify(sig os.Signal) {
-	s.Logger.Info("receive a signal, " + "signal: " + sig.String())
-	s.stop()
-	if s.Tracer != nil {
-		s.Tracer.Stop(s.Ctx)
-	}
+	s.stopOnce.Do(func() {
+		if sig != nil {
+			s.Logger.Info("receive signal: " + sig.String())
+		}
+		s.stop()
+		if s.Tracer != nil {
+			s.Tracer.Stop(s.Ctx)
+		}
+	})
 }
 
 func (s *Server) Shutdown() {
-	close(s.exit)
+	s.shutdownOnce.Do(func() { close(s.exit) })
 }
 
 func (s *Server) stop() {
@@ -166,6 +181,7 @@ func (s *Server) stop() {
 	}
 	if err := s.httpServer.Shutdown(ctx); err != nil {
 		s.Logger.Error("shutdown http webserve error", err.Error())
+		_ = s.httpServer.Close()
 	}
 	s.Logger.Info("Server is stopped.")
 }

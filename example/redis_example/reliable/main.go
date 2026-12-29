@@ -2,11 +2,12 @@ package main
 
 import (
 	"fmt"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	"github.com/donetkit/contrib/db/queue/queue_reliable"
 	rredis "github.com/donetkit/contrib/db/redis"
 	"github.com/donetkit/contrib/tracer"
-	"time"
 )
 
 const (
@@ -22,7 +23,7 @@ func main() {
 	var traceServer *tracer.Server
 
 	fs := tracer.NewFallbackSampler(1)
-	tp, err := tracer.NewTracerProvider(service, "127.0.0.1", environment, 6831, fs)
+	tp, err := tracer.NewTracerProvider(service, "127.0.0.1", environment, 4318, fs)
 	if err == nil {
 		jaeger := tracer.Jaeger{}
 		traceServer = tracer.New(tracer.WithName(service), tracer.WithProvider(tp), tracer.WithPropagators(jaeger))

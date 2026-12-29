@@ -2,11 +2,12 @@ package memory
 
 import (
 	"bytes"
-	"io/ioutil"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -60,39 +61,42 @@ func TestCache(t *testing.T) {
 }
 
 func TestCacheTimes(t *testing.T) {
-	tc := New(WithDefaultExpiration(50*time.Millisecond), WithCleanupInterval(1*time.Millisecond))
-	tc.Set("a", 1, 0)
-	tc.Set("b", 2, -1)
-	tc.Set("c", 3, 20*time.Millisecond)
-	tc.Set("d", 4, 70*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		tc := New(WithDefaultExpiration(50*time.Millisecond), WithCleanupInterval(1*time.Millisecond))
+		defer tc.Close()
+		tc.Set("a", 1, 0)
+		tc.Set("b", 2, -1)
+		tc.Set("c", 3, 20*time.Millisecond)
+		tc.Set("d", 4, 70*time.Millisecond)
 
-	<-time.After(25 * time.Millisecond)
-	v := tc.Get("c")
-	if v != nil {
-		t.Error("Found c when it should have been automatically deleted")
-	}
+		<-time.After(25 * time.Millisecond)
+		v := tc.Get("c")
+		if v != nil {
+			t.Error("Found c when it should have been automatically deleted")
+		}
 
-	<-time.After(30 * time.Millisecond)
-	v = tc.Get("a")
-	if v != nil {
-		t.Error("Found a when it should have been automatically deleted")
-	}
+		<-time.After(30 * time.Millisecond)
+		v = tc.Get("a")
+		if v != nil {
+			t.Error("Found a when it should have been automatically deleted")
+		}
 
-	v = tc.Get("b")
-	if v == nil {
-		t.Error("Did not find b even though it was set to never expire")
-	}
+		v = tc.Get("b")
+		if v == nil {
+			t.Error("Did not find b even though it was set to never expire")
+		}
 
-	v = tc.Get("d")
-	if v == nil {
-		t.Error("Did not find d even though it was set to expire later than the default")
-	}
+		v = tc.Get("d")
+		if v == nil {
+			t.Error("Did not find d even though it was set to expire later than the default")
+		}
 
-	<-time.After(20 * time.Millisecond)
-	v = tc.Get("d")
-	if v != nil {
-		t.Error("Found d when it should have been automatically deleted (later than the default)")
-	}
+		<-time.After(20 * time.Millisecond)
+		v = tc.Get("d")
+		if v != nil {
+			t.Error("Found d when it should have been automatically deleted (later than the default)")
+		}
+	})
 }
 
 func TestStorePointerToStruct(t *testing.T) {
@@ -524,17 +528,14 @@ func TestFileSerialization(t *testing.T) {
 	tc := New()
 	tc.Set("a", "a", 0)
 	tc.Set("b", "b", 0)
-	f, err := ioutil.TempFile("", "go-cache-cache.dat")
-	if err != nil {
-		t.Fatal("Couldn't create cache file:", err)
+	fname := filepath.Join(t.TempDir(), "cache.dat")
+	if err := tc.SaveFile(fname); err != nil {
+		t.Fatal(err)
 	}
-	fname := f.Name()
-	f.Close()
-	tc.SaveFile(fname)
 
 	oc := New()
 	oc.Set("a", "aa", 0) // this should not be overwritten
-	err = oc.LoadFile(fname)
+	err := oc.LoadFile(fname)
 	if err != nil {
 		t.Error(err)
 	}
@@ -759,5 +760,60 @@ func BenchmarkMutexMapSetDeleteSingleLock(b *testing.B) {
 		m["foo"] = "bar"
 		delete(m, "foo")
 		mu.Unlock()
+	}
+}
+
+func TestCacheOperations(t *testing.T) {
+	c := New()
+	if !c.SetNX("a", uint64(5), 0) || c.SetNX("a", 4, 0) {
+		t.Fatal("SetNX failed")
+	}
+	if n, err := c.Decrement("a", 2); n != 3 || err != nil || c.Get("a") != uint64(3) {
+		t.Fatal(n, err)
+	}
+	if err := c.SetEX("b", float32(2), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.IncrementFloat("b", 0.5); n != 2.5 || err != nil {
+		t.Fatal(n, err)
+	}
+	if c.Exists("a", "b", "c") != 2 {
+		t.Error("wrong count")
+	}
+	if _, err := c.GetString("b"); err == nil {
+		t.Error("expected type error")
+	}
+	sc := newShardedCache(1, 0)
+	sc.Set("test", 10, 0)
+	if n, err := sc.Decrement("test", 1); n != 9 || err != nil {
+		t.Fatal(n, err)
+	}
+}
+
+func TestNarrowDecrement(t *testing.T) {
+	c := New()
+	c.Set("a", uint8(5), 0)
+	if n, err := c.Decrement("a", 257); n != 0 || err != nil {
+		t.Fatal(n, err)
+	}
+}
+
+func TestSaveFilePreservesLastSnapshotOnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.gob")
+	c := New()
+	c.Set("kept", "value", 0)
+	if err := c.SaveFile(path); err != nil {
+		t.Fatal(err)
+	}
+	c.Set("unsupported", make(chan int), 0)
+	if err := c.SaveFile(path); err == nil {
+		t.Fatal("expected encoding error")
+	}
+	restored := New()
+	if err := restored.LoadFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Get("kept") != "value" {
+		t.Fatal("previous snapshot was lost")
 	}
 }

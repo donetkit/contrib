@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
-	"github.com/donetkit/contrib/server/http_grpc_serve"
-	"google.golang.org/grpc"
 	"net/http"
+
+	"github.com/donetkit/contrib/server/http_grpc_serve"
 )
 
 func registerHTTP(ctx context.Context, s *http_grpc_serve.Server) {
@@ -15,10 +15,10 @@ func registerHTTP(ctx context.Context, s *http_grpc_serve.Server) {
 }
 
 func registerGRPC(ctx context.Context, s *http_grpc_serve.Server) {
-	grpcServer := grpc.NewServer()
+	grpcServer := s.GServer
 	//pb.RegisterGreeterServer(grpcServer, new(Server))
 	if err := grpcServer.Serve(s.GRPCListener); err != nil {
-		panic(err)
+		s.Logger.Error(err)
 	}
 }
 

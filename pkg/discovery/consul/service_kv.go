@@ -1,8 +1,9 @@
 package consul
 
 import (
-	consulApi "github.com/hashicorp/consul/api"
-	"github.com/pkg/errors"
+	"errors"
+
+	consulApi "github.com/hashicorp/consul/api/v2"
 )
 
 func (s *Client) Get(key string) ([]byte, error) {

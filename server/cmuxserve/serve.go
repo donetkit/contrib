@@ -3,6 +3,12 @@ package cmuxserve
 import (
 	"context"
 	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	"github.com/donetkit/contrib/pkg/discovery"
 	server2 "github.com/donetkit/contrib/server"
@@ -12,15 +18,13 @@ import (
 	"github.com/donetkit/contrib/utils/files"
 	"github.com/donetkit/contrib/utils/gtime"
 	chost "github.com/donetkit/contrib/utils/host"
-	"github.com/shirou/gopsutil/host"
+	"github.com/shirou/gopsutil/v4/host"
 	"github.com/soheilhy/cmux"
-	"net"
-	"os"
-	"strconv"
-	"time"
 )
 
 type Server struct {
+	shutdownOnce    sync.Once
+	stopOnce        sync.Once
 	exit            chan struct{}
 	Ctx             context.Context
 	Tracer          *tracer.Server
@@ -38,7 +42,8 @@ type Server struct {
 	readTimeout   time.Duration
 	writerTimeout time.Duration
 
-	CMux cmux.CMux
+	listener net.Listener
+	CMux     cmux.CMux
 }
 
 func New(opts ...Option) *Server {
@@ -67,8 +72,9 @@ func New(opts ...Option) *Server {
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		server.Logger.Error(err)
-		os.Exit(0)
+		return nil
 	}
+	server.listener = lis
 	server.CMux = cmux.New(lis)
 	return server
 }
@@ -123,18 +129,12 @@ func (s *Server) AddTrace(tracer *tracer.Server) *Server {
 func (s *Server) Run() {
 	go func() {
 		s.CMux.SetReadTimeout(s.readTimeout)
-		if err := s.CMux.Serve(); err != nil {
-			return
-		}
+		defer s.Shutdown()
+		_ = s.CMux.Serve()
 	}()
 	s.registerDiscovery()
 	s.printLog()
-	systemsignal.HookSignals(s)
-	//s.awaitSignal()
-	select {
-	case _ = <-s.exit:
-		os.Exit(0)
-	}
+	s.StopNotify(systemsignal.Wait(s.exit))
 }
 
 func (s *Server) SetRunMode(mode string) {
@@ -142,15 +142,19 @@ func (s *Server) SetRunMode(mode string) {
 }
 
 func (s *Server) StopNotify(sig os.Signal) {
-	s.Logger.Info("receive a signal, " + "signal: " + sig.String())
-	s.stop()
-	if s.Tracer != nil {
-		s.Tracer.Stop(s.Ctx)
-	}
+	s.stopOnce.Do(func() {
+		if sig != nil {
+			s.Logger.Info("receive signal: " + sig.String())
+		}
+		s.stop()
+		if s.Tracer != nil {
+			s.Tracer.Stop(s.Ctx)
+		}
+	})
 }
 
 func (s *Server) Shutdown() {
-	close(s.exit)
+	s.shutdownOnce.Do(func() { close(s.exit) })
 }
 
 func (s *Server) stop() {
@@ -159,6 +163,7 @@ func (s *Server) stop() {
 		s.Logger.Error("deregister http webserve error", err.Error())
 	}
 	s.CMux.Close()
+	_ = s.listener.Close()
 	//time.Sleep(time.Second * 3)
 	s.Logger.Info("Server is stopped.")
 }

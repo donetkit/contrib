@@ -1,12 +1,12 @@
 package gstring
 
 import (
-	"math/rand"
+	"crypto/rand"
+	"errors"
 	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -19,67 +19,37 @@ const (
 )
 
 // GenerateNonce 生成一个长度为 NonceLength 的随机字符串（只包含大小写字母与数字）
-func GenerateNonce() (string, error) {
-	bytes := make([]byte, NonceLength)
-	_, err := rand.Read(bytes)
-	if err != nil {
-		return "", err
+func GenerateNonce() (string, error) { return GenerateNonceLength(NonceLength) }
+
+// GenerateNonceLength generates uniformly distributed alphanumeric characters.
+func GenerateNonceLength(length int) (string, error) {
+	if length < 0 {
+		return "", errors.New("negative nonce length")
 	}
-	symbolsByteLength := byte(len(NonceSymbols))
-	for i, b := range bytes {
-		bytes[i] = NonceSymbols[b%symbolsByteLength]
+	out := make([]byte, length)
+	const limit = 256 - 256%len(NonceSymbols)
+	for i := 0; i < length; {
+		if _, err := rand.Read(out[i:]); err != nil {
+			return "", err
+		}
+		for _, b := range out[i:] {
+			if int(b) < limit {
+				out[i] = NonceSymbols[int(b)%len(NonceSymbols)]
+				i++
+			}
+		}
 	}
-	return string(bytes), nil
+	return string(out), nil
 }
 
-// GenerateNonceLength 生成一个长度为 Length 的随机字符串（只包含大小写字母与数字）
-func GenerateNonceLength(Length int) (string, error) {
-	bytes := make([]byte, Length)
-	_, err := rand.Read(bytes)
-	if err != nil {
-		return "", err
-	}
-	symbolsByteLength := byte(len(NonceSymbols))
-	for i, b := range bytes {
-		bytes[i] = NonceSymbols[b%symbolsByteLength]
-	}
-	return string(bytes), nil
-}
-
-// RandomString fun
 func RandomString(length int) string {
-	b := []byte(NonceSymbols)
-	var result []byte
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	for i := 0; i < length; i++ {
-		result = append(result, b[r.Intn(len(b))])
-	}
-	return string(result)
+	s, _ := GenerateNonceLength(length)
+	return s
 }
 
 // Join concatenates the elements of its first argument to create a single string. The separator
 // string sep is placed between elements in the resulting string.
-func Join(elems []string, sep string) string {
-	switch len(elems) {
-	case 0:
-		return ""
-	case 1:
-		return elems[0]
-	}
-	n := len(sep) * (len(elems) - 1)
-	for i := 0; i < len(elems); i++ {
-		n += len(elems[i])
-	}
-
-	var b strings.Builder
-	b.Grow(n)
-	b.WriteString(elems[0])
-	for _, s := range elems[1:] {
-		b.WriteString(sep)
-		b.WriteString(s)
-	}
-	return b.String()
-}
+func Join(elems []string, sep string) string { return strings.Join(elems, sep) }
 
 // NewLine new line
 func NewLine() string {

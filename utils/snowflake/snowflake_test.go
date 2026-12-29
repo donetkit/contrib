@@ -3,6 +3,7 @@ package snowflake
 import (
 	"bytes"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -39,23 +40,24 @@ func TestGenerateDuplicateID(t *testing.T) {
 	}
 }
 
-// I feel like there's probably a better way
 func TestRace(t *testing.T) {
-
-	node, _ := NewNode(1)
-
-	go func() {
-		for i := 0; i < 1000000000; i++ {
-
-			NewNode(1)
+	node, err := NewNode(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 4000 {
+			if _, err := NewNode(1); err != nil {
+				t.Error(err)
+				return
+			}
 		}
-	}()
-
-	for i := 0; i < 4000; i++ {
-
+	})
+	for range 4000 {
 		node.Generate()
 	}
-
+	wg.Wait()
 }
 
 //******************************************************************************

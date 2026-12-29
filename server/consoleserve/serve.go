@@ -3,6 +3,11 @@ package consoleserve
 import (
 	"context"
 	"fmt"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	server2 "github.com/donetkit/contrib/server"
 	"github.com/donetkit/contrib/server/systemsignal"
@@ -10,23 +15,22 @@ import (
 	"github.com/donetkit/contrib/utils/console_colors"
 	"github.com/donetkit/contrib/utils/files"
 	"github.com/donetkit/contrib/utils/gtime"
-	"github.com/shirou/gopsutil/host"
-	"os"
-	"strconv"
-	"time"
+	"github.com/shirou/gopsutil/v4/host"
 )
 
 type Server struct {
-	exit        chan struct{}
-	Ctx         context.Context
-	Tracer      *tracer.Server
-	Logger      glog.ILoggerEntry
-	ServiceName string
-	Version     string
-	protocol    string
-	pId         int
-	environment string
-	runMode     string
+	shutdownOnce sync.Once
+	stopOnce     sync.Once
+	exit         chan struct{}
+	Ctx          context.Context
+	Tracer       *tracer.Server
+	Logger       glog.ILoggerEntry
+	ServiceName  string
+	Version      string
+	protocol     string
+	pId          int
+	environment  string
+	runMode      string
 }
 
 func New(opts ...Option) *Server {
@@ -67,11 +71,7 @@ func (s *Server) AddTrace(tracer *tracer.Server) *Server {
 
 func (s *Server) Run() {
 	s.printLog()
-	systemsignal.HookSignals(s)
-	select {
-	case _ = <-s.exit:
-		os.Exit(0)
-	}
+	s.StopNotify(systemsignal.Wait(s.exit))
 }
 
 func (s *Server) SetRunMode(mode string) {
@@ -79,17 +79,21 @@ func (s *Server) SetRunMode(mode string) {
 }
 
 func (s *Server) StopNotify(sig os.Signal) {
-	s.Logger.Info("receive a signal, " + "signal: " + sig.String())
-	if err := s.stop(); err != nil {
-		s.Logger.Error("stop http webserve error %s", err.Error())
-	}
-	if s.Tracer != nil {
-		s.Tracer.Stop(s.Ctx)
-	}
+	s.stopOnce.Do(func() {
+		if sig != nil {
+			s.Logger.Info("receive signal: " + sig.String())
+		}
+		if err := s.stop(); err != nil {
+			s.Logger.Error("stop http webserve error %s", err.Error())
+		}
+		if s.Tracer != nil {
+			s.Tracer.Stop(s.Ctx)
+		}
+	})
 }
 
 func (s *Server) Shutdown() {
-	close(s.exit)
+	s.shutdownOnce.Do(func() { close(s.exit) })
 }
 
 func (s *Server) stop() error {

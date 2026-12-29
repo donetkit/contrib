@@ -2,42 +2,37 @@ package gfunc
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"time"
 )
 
-func AsyncCallValue(ctx context.Context, value interface{}, f func(value interface{}) interface{}, timeOut ...time.Duration) (interface{}, error) {
-	timeout := time.Second * 1
+// Cancellation stops the wait. A callback already running must cooperate to stop.
+func AsyncCallValue(ctx context.Context, value any, f func(any) any, timeOut ...time.Duration) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	timeout := time.Second
 	if len(timeOut) > 0 {
 		timeout = timeOut[0]
 	}
-	done := make(chan interface{}, 1)
-	var result interface{}
-	go func(ctx context.Context, value interface{}) {
-		done <- f(value)
-	}(ctx, value)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	done := make(chan any, 1)
+	go func() { done <- f(value) }()
 	select {
-	case result = <-done:
+	case result := <-done:
 		return result, nil
-	case <-time.After(timeout):
-		return nil, fmt.Errorf("func time out")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, errors.New("func time out")
 	}
 }
 
-func AsyncCall(ctx context.Context, value interface{}, f func(value interface{}), timeOut ...time.Duration) error {
-	timeout := time.Second * 1
-	if len(timeOut) > 0 {
-		timeout = timeOut[0]
-	}
-	done := make(chan struct{}, 1)
-	go func(ctx context.Context, value interface{}) {
-		f(value)
-		done <- struct{}{}
-	}(ctx, value)
-	select {
-	case <-done:
-		return nil
-	case <-time.After(timeout):
-		return fmt.Errorf("func time out")
-	}
+func AsyncCall(ctx context.Context, value any, f func(any), timeOut ...time.Duration) error {
+	_, err := AsyncCallValue(ctx, value, func(v any) any { f(v); return nil }, timeOut...)
+	return err
 }

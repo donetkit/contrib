@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"io"
+	"runtime"
 	"time"
+	"weak"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -100,8 +102,8 @@ func (t *dbInstrum) withSpan(
 	ctx, span := t.tracer.Start(ctx, spanName,
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(attrs...))
+	defer span.End()
 	err := fn(ctx, span)
-	span.End()
 
 	if query != "" {
 		t.queryHistogram.Record(ctx, time.Since(startTime).Milliseconds(), metric.WithAttributes(t.attrs...))
@@ -219,9 +221,14 @@ func ReportDBStatsMetrics(db *sql.DB, opts ...Option) {
 		metric.WithDescription("The total number of connections closed due to SetConnMaxLifetime"),
 	)
 
-	if _, err := meter.RegisterCallback(
+	ref := weak.Make(db)
+	registration, err := meter.RegisterCallback(
 		func(ctx context.Context, o metric.Observer) error {
-			stats := db.Stats()
+			pool := ref.Value()
+			if pool == nil {
+				return nil
+			}
+			stats := pool.Stats()
 
 			o.ObserveInt64(maxOpenConns, int64(stats.MaxOpenConnections), metric.WithAttributes(labels...))
 
@@ -246,7 +253,10 @@ func ReportDBStatsMetrics(db *sql.DB, opts ...Option) {
 		connsClosedMaxIdle,
 		connsClosedMaxIdleTime,
 		connsClosedMaxLifetime,
-	); err != nil {
-		panic(err)
+	)
+	if err != nil {
+		otel.Handle(err)
+		return
 	}
+	runtime.AddCleanup(db, func(r metric.Registration) { _ = r.Unregister() }, registration)
 }

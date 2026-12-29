@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	"github.com/donetkit/contrib/db/queue/queue_stream"
 	rredis "github.com/donetkit/contrib/db/redis"
 	"github.com/donetkit/contrib/tracer"
-	"github.com/go-redis/redis/v8"
-	"time"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -20,11 +21,12 @@ const (
 var logs = glog.New()
 
 func main() {
-	ctx, _ := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	var traceServer *tracer.Server
 
 	fs := tracer.NewFallbackSampler(1)
-	tp, err := tracer.NewTracerProvider(service, "127.0.0.1", environment, 6831, fs)
+	tp, err := tracer.NewTracerProvider(service, "127.0.0.1", environment, 4318, fs)
 	if err == nil {
 		jaeger := tracer.Jaeger{}
 		traceServer = tracer.New(tracer.WithName(service), tracer.WithProvider(tp), tracer.WithPropagators(jaeger))
@@ -32,6 +34,7 @@ func main() {
 
 	var RedisClient = rredis.New(rredis.WithLogger(logs), rredis.WithAddr("127.0.0.1"), rredis.WithDB(13), rredis.WithPassword(""), rredis.WithTracer(traceServer))
 
+	defer RedisClient.Close()
 	fullRedis := queue_stream.NewStreamQueue(RedisClient, logs)
 
 	queue1 := fullRedis.GetStreamQueue(topic)

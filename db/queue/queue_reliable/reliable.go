@@ -2,22 +2,21 @@ package queue_reliable
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	"github.com/donetkit/contrib/db/queue/queue_delay"
 	"github.com/donetkit/contrib/utils/cache"
 	"github.com/donetkit/contrib/utils/gjson"
 	"github.com/donetkit/contrib/utils/grand"
 	chost "github.com/donetkit/contrib/utils/host"
-	"github.com/shirou/gopsutil/host"
-	"os"
-	"strings"
-	"time"
+	"github.com/redis/go-redis/v9"
 )
-
-var _Key string       //消息队列key
-var _StatusKey string //Status key
-var _Status RedisQueueStatus
 
 type RedisQueueStatus struct {
 	Key         string // 标识消费者的唯一Key
@@ -32,6 +31,11 @@ type RedisQueueStatus struct {
 }
 
 type RedisReliableQueue struct {
+	mu                          sync.Mutex
+	nextRetry                   time.Time
+	delay                       *queue_delay.RedisDelayQueue
+	delayOnce                   sync.Once
+	cancel                      context.CancelFunc
 	ctx                         context.Context   // Context
 	DB                          int               // redis DB 默认为 0
 	key                         string            // 消息队列key
@@ -50,10 +54,10 @@ type RedisReliableQueue struct {
 }
 
 func CreateStatus() RedisQueueStatus {
-	info, _ := host.Info()
+	hostname, _ := os.Hostname()
 	return RedisQueueStatus{
 		Key:         grand.RandAllString(8),
-		MachineName: info.Hostname,
+		MachineName: hostname,
 		UserName:    "",
 		ProcessId:   os.Getpid(),
 		Ip:          chost.GetOutBoundIp(),
@@ -63,10 +67,12 @@ func CreateStatus() RedisQueueStatus {
 }
 
 func New(client cache.ICache, key string, logger glog.ILogger) *RedisReliableQueue {
-	_Key = key
-	_Status = CreateStatus()
-	_StatusKey = fmt.Sprintf("%s:Status:%s", key, _Status.Key)
-	return &RedisReliableQueue{
+	if logger == nil {
+		logger = glog.New()
+	}
+	status := CreateStatus()
+	ctx, cancel := context.WithCancel(context.Background())
+	return &RedisReliableQueue{Status: status, cancel: cancel,
 		key:                         key,
 		RetryTimesWhenSendFailed:    3,
 		RetryIntervalWhenSendFailed: 1000,
@@ -74,9 +80,9 @@ func New(client cache.ICache, key string, logger glog.ILogger) *RedisReliableQue
 		MinPipeline:                 3,
 		logger:                      logger.WithField("mq_redis_reliable", "mq_redis_reliable"),
 		l:                           logger,
-		AckKey:                      fmt.Sprintf("%s:Ack:%s", key, _Status.Key),
+		AckKey:                      fmt.Sprintf("%s:Ack:%s", key, status.Key),
 		client:                      client,
-		ctx:                         context.Background(),
+		ctx:                         ctx,
 	}
 }
 
@@ -95,7 +101,7 @@ func (r *RedisReliableQueue) Add(values ...interface{}) int64 {
 		}
 		r.logger.Debug(fmt.Sprintf("发布到队列[%s]失败！", r.key))
 
-		if i < r.RetryTimesWhenSendFailed {
+		if i+1 < r.RetryTimesWhenSendFailed {
 			time.Sleep(time.Millisecond * time.Duration(r.RetryIntervalWhenSendFailed))
 		}
 	}
@@ -119,7 +125,7 @@ func (r *RedisReliableQueue) TakeOne(timeout ...int64) string {
 		rs = r.client.WithDB(r.DB).WithContext(r.ctx).RPopLPush(r.key, r.AckKey)
 	}
 	if len(rs) > 0 {
-		_Status.Consumes++
+		r.record(1, 0)
 	}
 	return rs
 }
@@ -139,6 +145,7 @@ func (r *RedisReliableQueue) Take(count ...int) []string {
 			values = append(values, rs)
 		}
 	}
+	r.record(int64(len(values)), 0)
 	return values
 
 }
@@ -146,7 +153,7 @@ func (r *RedisReliableQueue) Take(count ...int) []string {
 // Acknowledge 确认消费，从AckKey中删除
 func (r *RedisReliableQueue) Acknowledge(keys ...string) int64 {
 	var rs int64
-	_Status.Acks += int64(len(keys))
+	defer func() { r.record(0, rs) }()
 	for _, item := range keys {
 		val := r.client.WithDB(r.DB).WithContext(r.ctx).LRem(r.AckKey, 1, item)
 		if val > 0 {
@@ -157,89 +164,83 @@ func (r *RedisReliableQueue) Acknowledge(keys ...string) int64 {
 
 }
 
-var _delay *queue_delay.RedisDelayQueue
+func (r *RedisReliableQueue) record(consumes, acks int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Status.Consumes += consumes
+	r.Status.Acks += acks
+}
+
+func (r *RedisReliableQueue) Close() { r.cancel() }
 
 // InitDelay 初始化延迟队列功能。生产者自动初始化，消费者最好能够按队列初始化一次
 // 该功能是附加功能，需要消费者主动调用，每个队列的多消费者开一个即可。
 //
 //	核心工作是启动延迟队列的TransferAsync大循环，每个进程内按队列开一个最合适，多了没有用反而形成争夺。
 func (r *RedisReliableQueue) InitDelay() {
-	if _delay == nil {
-		queue_delay.New(r.client, fmt.Sprintf("%s:Delay", r.key), r.l)
-	}
-	go func() {
-		_delay.TransferAsync(r.ctx)
-	}()
+	r.delayOnce.Do(func() {
+		r.delay = queue_delay.New(r.client, r.key+":Delay", r.l)
+		r.delay.DB = r.DB
+		r.delay.TransferAsync(r.ctx)
+	})
 }
 
 // AddDelay 添加延迟消息
 func (r *RedisReliableQueue) AddDelay(value interface{}, delay int64) int64 {
 	r.InitDelay()
-	return _delay.Add(value, delay)
+	return r.delay.Add(value, delay)
 }
 
 // Publish 高级生产消息。消息体和消息键分离，业务层指定消息键，可随时查看或删除，同时避免重复生产
 //
-//	Publish 必须跟 ConsumeAsync 配对使用。
+//	Publish 必须跟 Consume 配对使用。
 //
 // messages 消息字典，id为键，消息体为值
 // expire 消息体过期时间，单位秒
 func (r *RedisReliableQueue) Publish(messages map[string]interface{}, expire int64) int64 {
-	if messages == nil {
+	client := r.client.WithDB(r.DB).WithContext(r.ctx)
+	keys := make([]any, 0, len(messages))
+	for key, val := range messages {
+		if err := client.Set(key, val, time.Duration(max(0, expire))*time.Second); err != nil {
+			r.logger.Error(err)
+			continue
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
 		return 0
 	}
-	var keys []string
-	if expire > 0 {
-		for key, val := range messages {
-			keys = append(keys, key)
-			r.client.WithDB(r.DB).WithContext(r.ctx).SetEX(key, val, time.Duration(expire)*time.Second)
-		}
-
-	} else {
-		for key, val := range messages {
-			keys = append(keys, key)
-			r.client.WithDB(r.DB).WithContext(r.ctx).Set(key, val, 0)
-		}
-	}
-	return r.client.WithDB(r.DB).WithContext(r.ctx).LPush(r.key, keys)
+	return client.LPush(r.key, keys...)
 
 }
 
-// Consume 高级消费消息。消息处理成功后，自动确认并删除消息体
-// Publish 必须跟 ConsumeAsync 配对使用。
+// Consume processes one published body. A positive result acknowledges the
+// message. A non-positive result leaves it pending for a later retry.
 func (r *RedisReliableQueue) Consume(fn func(value interface{}) int64, timeOut ...int64) int64 {
-	var timeout int64 = 0
-	if len(timeOut) > 0 {
-		timeout = timeOut[0]
-	}
-
-	r.RetryAck()
-
-	var msgId string
-	if timeout < 0 {
-		msgId = r.client.WithDB(r.DB).WithContext(r.ctx).RPopLPush(r.key, r.AckKey)
-	} else {
-		msgId = r.client.WithDB(r.DB).WithContext(r.ctx).BRPopLPush(r.key, r.AckKey, time.Duration(timeout)*time.Second)
-	}
-	if msgId == "" {
+	if fn == nil {
 		return 0
 	}
-	_Status.Consumes++
-	// 取出消息。如果重复消费，或者业务层已经删除消息，此时将拿不到
-	result, _ := r.client.WithDB(r.DB).WithContext(r.ctx).GetString(msgId)
-	if result == "" {
-		//   拿不到消息体，直接确认消息键
-		r.Acknowledge(msgId)
+	id := r.TakeOne(timeOut...)
+	if id == "" {
 		return 0
 	}
-
-	var rs = fn(result)
-
-	// 确认并删除消息
-	r.client.WithDB(r.DB).WithContext(r.ctx).Delete(msgId)
-	r.Acknowledge(msgId)
-
-	return rs
+	client := r.client.WithDB(r.DB).WithContext(r.ctx)
+	body, err := client.GetString(id)
+	if errors.Is(err, redis.Nil) {
+		// The body expired or another consumer already completed it.
+		r.Acknowledge(id)
+		return 0
+	}
+	if err != nil {
+		r.logger.Error(err)
+		return 0
+	}
+	result := fn(body)
+	if result > 0 {
+		client.Delete(id)
+		r.Acknowledge(id)
+	}
+	return result
 }
 
 // TakeAck 从确认列表弹出消息，用于消费中断后，重新恢复现场时获取
@@ -265,41 +266,52 @@ func (r *RedisReliableQueue) TakeAck(count ...int) []string {
 
 // ClearAllAck 清空所有Ack队列。危险操作！！！
 func (r *RedisReliableQueue) ClearAllAck() {
-	// 先找到所有Key
-
-	keys, _ := r.client.WithDB(r.DB).WithContext(r.ctx).Scan(0, fmt.Sprintf("%s:Ack:*", _Key), 1000)
+	keys := r.scan(r.key + ":Ack:")
 	if len(keys) > 0 {
 		r.client.WithDB(r.DB).WithContext(r.ctx).Delete(keys...)
 	}
-
 }
 
-var _nextRetry int64
+func (r *RedisReliableQueue) scan(prefix string) []string {
+	client := r.client.WithDB(r.DB).WithContext(r.ctx)
+	var cursor uint64
+	var keys []string
+	for {
+		page, next := client.Scan(cursor, prefix+"*", 1000)
+		for _, key := range page {
+			if strings.HasPrefix(key, prefix) {
+				keys = append(keys, key)
+			}
+		}
+		cursor = next
+		if cursor == 0 {
+			return keys
+		}
+	}
+}
 
-// RetryAck 消费获取，从Key弹出并备份到AckKey，支持阻塞 假定前面获取的消息已经确认，因该方法内部可能回滚确认队列，避免误杀 超时时间，默认0秒永远阻塞；负数表示直接返回，不阻塞。
+// RetryAck retries unacknowledged work at the configured interval per queue.
 func (r *RedisReliableQueue) RetryAck() {
-	var now = time.Now()
-	if _nextRetry < now.UnixMilli() {
-		_nextRetry = now.Add(time.Second * time.Duration(r.RetryInterval)).UnixMilli()
-		// 拿到死信，重新放入队列
-		data := r.RollbackAck(_Key, r.AckKey)
-		for _, item := range data {
-			r.logger.Debug(fmt.Sprintf("定时回滚死信：%s", item))
-		}
-		// 更新状态
-		r.UpdateStatus()
-		// 处理其它消费者遗留下来的死信，需要抢夺全局清理权，减少全局扫描次数
-		result := r.client.WithDB(r.DB).WithContext(r.ctx).SetNX(fmt.Sprintf("%s:AllStatus", _Key), _Status, time.Duration(r.RetryInterval)*time.Second)
-		if result {
-			r.RollbackAllAck()
-		}
-
+	now := time.Now()
+	r.mu.Lock()
+	if now.Before(r.nextRetry) {
+		r.mu.Unlock()
+		return
+	}
+	r.nextRetry = now.Add(time.Second * time.Duration(r.RetryInterval))
+	r.mu.Unlock()
+	r.RollbackAck(r.key, r.AckKey)
+	status := r.updateStatus()
+	if r.client.WithDB(r.DB).WithContext(r.ctx).SetNX(r.key+":AllStatus", status, time.Duration(r.RetryInterval)*time.Second) {
+		r.RollbackAllAck()
 	}
 }
 
 // RollbackAck 回滚指定AckKey内的消息到Key
 func (r *RedisReliableQueue) RollbackAck(key, ackKey string) []string {
-	// 消费所有数据
+	if key == ackKey {
+		return nil
+	}
 	var data []string
 	for {
 
@@ -313,70 +325,38 @@ func (r *RedisReliableQueue) RollbackAck(key, ackKey string) []string {
 }
 
 // UpdateStatus 更新状态
-func (r *RedisReliableQueue) UpdateStatus() {
-	// 更新状态，7天过期
-	_Status.LastActive = time.Now().UnixMilli()
-	r.client.WithDB(r.DB).WithContext(r.ctx).Set(_StatusKey, _Status, 7*24*3600)
+func (r *RedisReliableQueue) UpdateStatus() { r.updateStatus() }
+
+func (r *RedisReliableQueue) updateStatus() RedisQueueStatus {
+	r.mu.Lock()
+	r.Status.LastActive = time.Now().UnixMilli()
+	status := r.Status
+	r.mu.Unlock()
+	if err := r.client.WithDB(r.DB).WithContext(r.ctx).Set(r.key+":Status:"+status.Key, status, 7*24*time.Hour); err != nil {
+		r.logger.Error(err)
+	}
+	return status
 }
 
-// RollbackAllAck 全局回滚死信，一般由单一线程执行，避免干扰处理中数据
+// RollbackAllAck requeues stale consumers' work. Leave unknown owners alone.
 func (r *RedisReliableQueue) RollbackAllAck() int64 {
-	// 先找到所有Key
-	var count int
-	var ackKeys []string
-
-	keys, cursor := r.client.WithDB(r.DB).WithContext(r.ctx).Scan(0, fmt.Sprintf("%s:Status:*", _Key), 1000)
-	fmt.Println(cursor)
-	for _, key := range keys {
-		var ackKey = fmt.Sprintf("%s:Ack:%s", _Key, strings.TrimLeft(key, fmt.Sprintf("%s:Status:", _Key)))
-		ackKeys = append(ackKeys, ackKey)
-
-		var st = r.client.WithDB(r.DB).WithContext(r.ctx).Get(key)
-		if st != nil {
-			s, ok := st.(RedisQueueStatus)
-			if ok {
-				if s.LastActive+(r.RetryInterval+10)*1000 < time.Now().UnixMilli() {
-					if r.client.WithDB(r.DB).WithContext(r.ctx).Exists(ackKey) > 0 {
-						//r.logger.Debug(fmt.Sprintf("发现死信队列：%s", ackKey))
-						r.logger.Debugf("发现死信队列：%v", ackKey)
-
-						var list = r.RollbackAck(_Key, ackKey)
-						for _, item := range list {
-							r.logger.Debugf("全局回滚死信：%v", item)
-						}
-						count += len(list)
-					}
-
-					// 删除状态
-					r.client.WithDB(r.DB).WithContext(r.ctx).Delete(key)
-					r.logger.Debugf("删除队列状态：%v %v", key, gjson.Marshal(st))
-				}
-			}
+	client := r.client.WithDB(r.DB).WithContext(r.ctx)
+	prefix := r.key + ":Status:"
+	var count int64
+	for _, key := range r.scan(prefix) {
+		raw, err := client.GetString(key)
+		var status RedisQueueStatus
+		if err != nil || gjson.Unmarshal(raw, &status) != nil || status.Key == "" || prefix+status.Key != key {
+			continue
 		}
-	}
-
-	keys, cursor = r.client.WithDB(r.DB).WithContext(r.ctx).Scan(0, fmt.Sprintf("%s:Ack:*", _Key), 1000)
-	fmt.Println(cursor)
-	for _, key := range keys {
-
-		if !stringArray(&ackKeys, key) {
-			var msg = r.client.WithDB(r.DB).WithContext(r.ctx).LRange(key, 0, -1)
-			r.logger.Debugf("全局清理死信：%v %v", key, gjson.Marshal(msg))
-			r.client.WithDB(r.DB).WithContext(r.ctx).Delete(key)
-
+		if time.Since(time.UnixMilli(status.LastActive)) <= time.Duration(r.RetryInterval+10)*time.Second {
+			continue
 		}
-
-	}
-
-	return int64(count)
-
-}
-
-func stringArray(keys *[]string, key string) bool {
-	for _, val := range *keys {
-		if val == key {
-			return true
+		ackKey := r.key + ":Ack:" + status.Key
+		if ackKey == r.AckKey {
+			continue
 		}
+		count += int64(len(r.RollbackAck(r.key, ackKey)))
 	}
-	return false
+	return count
 }

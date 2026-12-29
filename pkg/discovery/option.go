@@ -2,6 +2,11 @@ package discovery
 
 import (
 	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -9,22 +14,25 @@ type HttpRouter func(r *CheckResponse)
 
 type CheckResponse struct {
 	Url        string
-	healthy    string
-	onTime     int64
+	healthy    atomic.Pointer[string]
+	onTime     atomic.Int64
 	RetryCount int
 }
 
 func (r *CheckResponse) Result() string {
-	r.onTime = time.Now().UnixNano() / 1000 / 1000
-	return r.healthy
+	r.onTime.Store(time.Now().UnixMilli())
+	if value := r.healthy.Load(); value != nil {
+		return *value
+	}
+	return ""
 }
 
 func (r *CheckResponse) GetOnTime() int64 {
-	return r.onTime
+	return r.onTime.Load()
 }
 
 func (r *CheckResponse) SetHealthy(healthy string) {
-	r.healthy = healthy
+	r.healthy.Store(&healthy)
 }
 
 // Option for queue system
@@ -75,7 +83,7 @@ func WithCheckPort(port int) Option {
 // WithTags set tags function
 func WithTags(tags ...string) Option {
 	return func(cfg *Config) {
-		cfg.Tags = tags
+		cfg.Tags = slices.Clone(tags)
 	}
 }
 
@@ -109,7 +117,7 @@ func WithTimeOut(timeOut int) Option {
 	}
 }
 
-// WithEnableHealthyStatus  checkHealthyStatus function
+// WithEnableHealthyStatus lets Consul apply the configured consecutive failure threshold.
 func WithEnableHealthyStatus() Option {
 	return func(cfg *Config) {
 		cfg.CheckHealthyStatus = true
@@ -127,7 +135,7 @@ func WithCheckType(checkType string) Option {
 func WithCheckTCP() Option {
 	return func(cfg *Config) {
 		cfg.CheckType = "TCP"
-		cfg.CheckPath = fmt.Sprintf("%s:%d", cfg.CheckAddr, cfg.CheckPort)
+		cfg.CheckPath = net.JoinHostPort(cfg.CheckAddr, strconv.Itoa(cfg.CheckPort))
 	}
 }
 
@@ -140,25 +148,31 @@ func WithCheckHTTP(router HttpRouter, checkHttp ...string) Option {
 			url = checkHttp[0]
 		}
 		cfg.CheckType = "HTTP"
-		cfg.CheckPath = url
-		cfg.CheckPath = fmt.Sprintf("http://%s:%d%s", cfg.CheckAddr, cfg.CheckPort, url)
+		cfg.CheckPath = "http://" + net.JoinHostPort(cfg.CheckAddr, strconv.Itoa(cfg.CheckPort)) + "/" + strings.TrimLeft(url, "/")
 		cfg.CheckResponse.Url = url
-		cfg.HttpRouter(cfg.CheckResponse)
+		if router != nil {
+			router(cfg.CheckResponse)
+		}
 	}
 }
 
-// WithCheckGrpc set checkHttp function r.GET(url, func(c *gin.Context) { c.String(200, "Healthy") })
+// WithCheckGrpc selects a gRPC health check, optionally for a named service.
+// Without a service name Consul checks the server's overall health.
 func WithCheckGrpc(router HttpRouter, checkPath ...string) Option {
 	return func(cfg *Config) {
 		cfg.HttpRouter = router
-		var url = fmt.Sprintf("/health/%s.health", cfg.Id)
-		if len(checkPath) > 0 {
-			url = checkPath[0]
-		}
 		cfg.CheckType = "GRPC"
-		cfg.CheckPath = url
-		cfg.CheckPath = fmt.Sprintf("%v:%v/%v", cfg.CheckAddr, cfg.CheckPort, url)
-		cfg.CheckResponse.Url = url
-		cfg.HttpRouter(cfg.CheckResponse)
+		cfg.CheckPath = net.JoinHostPort(cfg.CheckAddr, strconv.Itoa(cfg.CheckPort))
+		var name string
+		if len(checkPath) > 0 {
+			name = strings.TrimLeft(checkPath[0], "/")
+		}
+		if name != "" {
+			cfg.CheckPath += "/" + name
+		}
+		cfg.CheckResponse.Url = name
+		if router != nil {
+			router(cfg.CheckResponse)
+		}
 	}
 }

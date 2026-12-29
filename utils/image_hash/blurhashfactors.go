@@ -8,12 +8,12 @@ func factorsYCbCR(img *image.YCbCr, factors []float64) {
 	var scale float64
 	var lr, lg, lb float64
 
-	height := img.Bounds().Max.Y
-	width := img.Bounds().Max.X
+	height := img.Bounds().Dy()
+	width := img.Bounds().Dx()
 	size := float64(width * height)
 	for y := 0; y < height; y++ {
 		for x := 0; x < width; x++ {
-			rt, gt, bt, _ := img.YCbCrAt(x, y).RGBA()
+			rt, gt, bt, _ := img.YCbCrAt(x+img.Bounds().Min.X, y+img.Bounds().Min.Y).RGBA()
 			lr = channelToLinear[rt>>8]
 			lg = channelToLinear[gt>>8]
 			lb = channelToLinear[bt>>8]
@@ -42,12 +42,12 @@ func factorsRGBA(img *image.RGBA, factors []float64) {
 	var scale float64
 	var lr, lg, lb float64
 
-	height := img.Bounds().Max.Y
-	width := img.Bounds().Max.X
+	height := img.Bounds().Dy()
+	width := img.Bounds().Dx()
 	size := float64(width * height)
 	for y := 0; y < height; y++ {
 		for x := 0; x < width; x++ {
-			rt, gt, bt, _ := img.RGBAAt(x, y).RGBA()
+			rt, gt, bt, _ := img.RGBAAt(x+img.Bounds().Min.X, y+img.Bounds().Min.Y).RGBA()
 			lr = channelToLinear[rt>>8]
 			lg = channelToLinear[gt>>8]
 			lb = channelToLinear[bt>>8]
@@ -76,12 +76,12 @@ func factorsDefault(img image.Image, factors []float64) {
 	var scale float64
 	var lr, lg, lb float64
 
-	height := img.Bounds().Max.Y
-	width := img.Bounds().Max.X
+	height := img.Bounds().Dy()
+	width := img.Bounds().Dx()
 	size := float64(width * height)
 	for y := 0; y < height; y++ {
 		for x := 0; x < width; x++ {
-			rt, gt, bt, _ := img.At(x, y).RGBA()
+			rt, gt, bt, _ := img.At(x+img.Bounds().Min.X, y+img.Bounds().Min.Y).RGBA()
 			lr = channelToLinear[rt>>8]
 			lg = channelToLinear[gt>>8]
 			lb = channelToLinear[bt>>8]

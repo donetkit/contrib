@@ -3,23 +3,26 @@ package grpcserve
 import (
 	"context"
 	"fmt"
+	"math"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	"github.com/donetkit/contrib/pkg/discovery"
 	server2 "github.com/donetkit/contrib/server"
+	"github.com/donetkit/contrib/server/internal/grpcstop"
 	"github.com/donetkit/contrib/server/systemsignal"
 	"github.com/donetkit/contrib/tracer"
 	"github.com/donetkit/contrib/utils/console_colors"
 	"github.com/donetkit/contrib/utils/files"
 	"github.com/donetkit/contrib/utils/gtime"
 	chost "github.com/donetkit/contrib/utils/host"
-	"github.com/shirou/gopsutil/host"
+	"github.com/shirou/gopsutil/v4/host"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	"math"
-	"net"
-	"os"
-	"strconv"
-	"time"
 )
 
 const (
@@ -31,6 +34,8 @@ const (
 )
 
 type Server struct {
+	shutdownOnce    sync.Once
+	stopOnce        sync.Once
 	exit            chan struct{}
 	Ctx             context.Context
 	Tracer          *tracer.Server
@@ -162,25 +167,21 @@ func (s *Server) Run() {
 	if s.GServer == nil {
 		s.NewServer()
 	}
-	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
+	addr := net.JoinHostPort(s.Host, strconv.Itoa(s.Port))
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		s.Logger.Error(err)
-		os.Exit(0)
+		return
 	}
 	s.registerDiscovery()
 	go func() {
 		if err := s.GServer.Serve(lis); err != nil && err != grpc.ErrServerStopped {
-			return
+			s.Logger.Error(err)
 		}
+		s.Shutdown()
 	}()
 	s.printLog()
-	systemsignal.HookSignals(s)
-	//s.awaitSignal()
-	select {
-	case _ = <-s.exit:
-		os.Exit(0)
-	}
+	s.StopNotify(systemsignal.Wait(s.exit))
 }
 
 func (s *Server) SetRunMode(mode string) {
@@ -188,15 +189,19 @@ func (s *Server) SetRunMode(mode string) {
 }
 
 func (s *Server) StopNotify(sig os.Signal) {
-	s.Logger.Info("receive a signal, " + "signal: " + sig.String())
-	s.stop()
-	if s.Tracer != nil {
-		s.Tracer.Stop(s.Ctx)
-	}
+	s.stopOnce.Do(func() {
+		if sig != nil {
+			s.Logger.Info("receive signal: " + sig.String())
+		}
+		s.stop()
+		if s.Tracer != nil {
+			s.Tracer.Stop(s.Ctx)
+		}
+	})
 }
 
 func (s *Server) Shutdown() {
-	close(s.exit)
+	s.shutdownOnce.Do(func() { close(s.exit) })
 }
 
 func (s *Server) stop() {
@@ -204,8 +209,10 @@ func (s *Server) stop() {
 	if err := s.deregister(); err != nil {
 		s.Logger.Error("deregister http webserve error", err.Error())
 	}
-	s.GServer.GracefulStop()
-	//time.Sleep(time.Second * 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	grpcstop.Shutdown(ctx, s.GServer)
+
 	s.Logger.Info("Server is stopped.")
 }
 

@@ -22,7 +22,10 @@ func pKCS7UnPadding(data []byte) ([]byte, error) {
 		return nil, errors.New("data is empty")
 	} else {
 		padding := int(data[length-1])
-		return data[:(length - padding)], nil
+		if padding < 1 || padding > aes.BlockSize || padding > length || !bytes.Equal(data[length-padding:], bytes.Repeat([]byte{byte(padding)}, padding)) {
+			return nil, errors.New("invalid ciphertext")
+		}
+		return data[:length-padding], nil
 	}
 }
 
@@ -48,6 +51,9 @@ func aesDeCrypt(data []byte, key []byte) (string, error) {
 		return "", err
 	}
 	blockSize := block.BlockSize()
+	if len(data) == 0 || len(data)%blockSize != 0 {
+		return "", errors.New("invalid ciphertext")
+	}
 	blockMode := cipher.NewCBCDecrypter(block, key[:blockSize])
 	origData := make([]byte, len(data))
 	blockMode.CryptBlocks(origData, data)
@@ -58,7 +64,8 @@ func aesDeCrypt(data []byte, key []byte) (string, error) {
 	return string(origData), err
 }
 
-// EnCrypt 加密
+// EnCrypt encodes legacy CBC data.
+// Deprecated: use EncryptGCM for new data.
 func EnCrypt(str, key string) (string, error) {
 	result, err := aesEncrypt([]byte(str), []byte(key))
 	if err != nil {
@@ -67,12 +74,51 @@ func EnCrypt(str, key string) (string, error) {
 	return hex.EncodeToString(result), nil
 }
 
-// DeCrypt 解密
+// DeCrypt decodes legacy CBC data.
+// Deprecated: use DecryptGCM for new data.
 func DeCrypt(str, key string) (string, error) {
-	temp, _ := hex.DecodeString(str)
+	temp, err := hex.DecodeString(str)
+	if err != nil {
+		return "", err
+	}
 	res, err := aesDeCrypt(temp, []byte(key))
 	if err != nil {
 		return "", err
 	}
 	return res, nil
+}
+
+// EncryptGCM returns a hex-encoded authenticated message with a random nonce.
+// Use a separate AES key for this format.
+func EncryptGCM(plaintext, key string) (string, error) {
+	aead, err := newGCM(key)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(aead.Seal(nil, nil, []byte(plaintext), nil)), nil
+}
+
+// DecryptGCM accepts only authenticated GCM messages.
+func DecryptGCM(encoded, key string) (string, error) {
+	aead, err := newGCM(key)
+	if err != nil {
+		return "", err
+	}
+	data, err := hex.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	plaintext, err := aead.Open(nil, nil, data, nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plaintext), nil
+}
+
+func newGCM(key string) (cipher.AEAD, error) {
+	block, err := aes.NewCipher([]byte(key))
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
 }

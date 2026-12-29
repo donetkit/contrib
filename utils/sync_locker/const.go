@@ -1,22 +1,42 @@
 package sync_locker
 
-const (
-	// 默认超时的毫秒数(1小时)
-	conDefaultTimeoutMilliseconds = 60 * 60 * 1000
+import (
+	"context"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
+	"time"
 
-	// 写锁每次休眠的时间比读锁的更短，这样是因为写锁有更高的优先级，所以尝试的频率更大
-	// 写锁每次休眠的毫秒数
-	conLockSleepMillisecond = 1
-
-	// 读锁每次休眠的毫秒数
-	conBlockSleepMillisecond = 2
+	"golang.org/x/sync/semaphore"
 )
 
-// 获取超时时间
-func getTimeout(timeout int) int {
-	if timeout > 0 {
-		return timeout
-	} else {
-		return conDefaultTimeoutMilliseconds
+// A writer takes the entire semaphore. Readers share it until a writer queues.
+const writerWeight = 1 << 30
+
+type lockState struct {
+	once sync.Once
+	sem  *semaphore.Weighted
+	last atomic.Pointer[[]byte]
+}
+
+func (s *lockState) acquire(timeout int, weight int64) (bool, string, string) {
+	s.once.Do(func() { s.sem = semaphore.NewWeighted(writerWeight) })
+	if !s.sem.TryAcquire(weight) {
+		ctx := context.Background()
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+			defer cancel()
+		}
+		if err := s.sem.Acquire(ctx, weight); err != nil {
+			var prev string
+			if stack := s.last.Load(); stack != nil {
+				prev = string(*stack)
+			}
+			return false, prev, string(debug.Stack())
+		}
 	}
+	stack := debug.Stack()
+	s.last.Store(&stack)
+	return true, "", ""
 }

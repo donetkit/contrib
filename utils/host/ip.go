@@ -2,7 +2,7 @@ package host
 
 import (
 	"net"
-	"regexp"
+	"net/netip"
 	"strings"
 )
 
@@ -10,9 +10,8 @@ import (
 func GetOutBoundIp() string {
 	conn, err := net.Dial("udp", "8.8.8.8:53")
 	if err == nil {
-		localAddr := conn.LocalAddr().(*net.UDPAddr)
-		ip := strings.Split(localAddr.String(), ":")[0]
-		return ip
+		defer conn.Close()
+		return conn.LocalAddr().(*net.UDPAddr).IP.String()
 	}
 	return GetLocalIp()
 }
@@ -61,21 +60,14 @@ func GetLocalIPs() []string {
 }
 
 func VerifyIpV4(ip string) bool {
-	comp := regexp.MustCompile(`([1-9]?\d|1\d{2}|2[0-4]\d|25[0-5])(\.([1-9]?\d|1\d{2}|2[0-4]\d|25[0-5])){3}$`)
-	subMatch := comp.FindAllStringSubmatch(ip, -1)
-	if len(subMatch) <= 0 {
-		return false
-	}
-	return true
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && addr.Is4()
 }
 
 func VerifyIpV6(ip string) bool {
-	ip = strings.ReplaceAll(ip, "[", "")
-	ip = strings.ReplaceAll(ip, "]", "")
-	comp := regexp.MustCompile(`^(([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:([0-9a-fA-F]{1,4}|:)|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]).){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]).){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))$`)
-	subMatch := comp.FindAllStringSubmatch(ip, -1)
-	if len(subMatch) <= 0 {
-		return false
+	if strings.HasPrefix(ip, "[") && strings.HasSuffix(ip, "]") {
+		ip = ip[1 : len(ip)-1]
 	}
-	return true
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && addr.Is6()
 }

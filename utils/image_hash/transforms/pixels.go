@@ -13,7 +13,7 @@ import (
 func Rgb2GrayFast(colorImg image.Image, pixels *[]float64) {
 	bounds := colorImg.Bounds()
 	w, h := bounds.Max.X-bounds.Min.X, bounds.Max.Y-bounds.Min.Y
-	if w != h {
+	if w != h || w <= 0 || pixels == nil || len(*pixels)/w < h {
 		return
 	}
 	switch c := colorImg.(type) {
@@ -35,7 +35,7 @@ func pixel2Gray(r, g, b, a uint32) float64 {
 func rgb2GrayDefault(colorImg image.Image, pixels []float64, s int) {
 	for i := 0; i < s; i++ {
 		for j := 0; j < s; j++ {
-			pixels[(i*s)+j] = pixel2Gray(colorImg.At(j, i).RGBA())
+			pixels[(i*s)+j] = pixel2Gray(colorImg.At(j+colorImg.Bounds().Min.X, i+colorImg.Bounds().Min.Y).RGBA())
 		}
 	}
 }
@@ -57,8 +57,8 @@ func PixelYCnCRGray(img *image.YCbCr, pixels []float64) {
 	s := img.Rect.Max.X - img.Rect.Min.X
 	for y := 0; y < s; y++ {
 		for x := 0; x < s; x++ {
-			yi := img.YOffset(x, y)
-			ci := img.COffset(x, y)
+			yi := img.YOffset(x+img.Rect.Min.X, y+img.Rect.Min.Y)
+			ci := img.COffset(x+img.Rect.Min.X, y+img.Rect.Min.Y)
 
 			yy := img.Y[yi]
 			cb := img.Cb[ci]
@@ -107,7 +107,7 @@ func OldYCbCR2Gray(colorImg *image.YCbCr, pixels []float64, s int) {
 func rgb2GrayRGBA(colorImg *image.RGBA, pixels []float64, s int) {
 	for i := 0; i < s; i++ {
 		for j := 0; j < s; j++ {
-			pixels[(i*s)+j] = pixel2Gray(colorImg.At(j, i).RGBA())
+			pixels[(i*s)+j] = pixel2Gray(colorImg.RGBAAt(j+colorImg.Rect.Min.X, i+colorImg.Rect.Min.Y).RGBA())
 		}
 	}
 }
@@ -121,7 +121,7 @@ func Rgb2Gray(colorImg image.Image) [][]float64 {
 	for i := range pixels {
 		pixels[i] = make([]float64, w)
 		for j := range pixels[i] {
-			color := colorImg.At(j, i)
+			color := colorImg.At(j+colorImg.Bounds().Min.X, i+colorImg.Bounds().Min.Y)
 			r, g, b, _ := color.RGBA()
 			lum := 0.299*float64(r/257) + 0.587*float64(g/257) + 0.114*float64(b/256)
 			pixels[i][j] = lum
@@ -133,10 +133,18 @@ func Rgb2Gray(colorImg image.Image) [][]float64 {
 
 // FlattenPixels function flattens 2d array into 1d array.
 func FlattenPixels(pixels [][]float64, x int, y int) []float64 {
+	if x < 0 || y < 0 || len(pixels) < y {
+		return nil
+	}
+	for _, row := range pixels[:y] {
+		if len(row) < x {
+			return nil
+		}
+	}
 	flattens := make([]float64, x*y)
 	for i := 0; i < y; i++ {
 		for j := 0; j < x; j++ {
-			flattens[y*i+j] = pixels[i][j]
+			flattens[x*i+j] = pixels[i][j]
 		}
 	}
 	return flattens

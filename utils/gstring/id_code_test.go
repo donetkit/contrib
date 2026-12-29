@@ -1,8 +1,8 @@
 package gstring
 
 import (
+	"math"
 	"testing"
-	"time"
 )
 
 func TestIDCode(t *testing.T) {
@@ -22,13 +22,25 @@ func TestIDCode(t *testing.T) {
 }
 
 func TestIDCodeTimespan(t *testing.T) {
-	id := time.Now().Unix()
-	code := GenCodeReverse(id)
-	value, err := CodeToIDReverse(code)
-	if err == nil && value == id {
-		t.Logf("id:%v code:%v pass", id, code)
-	} else {
-		t.Errorf("id:%v code:%v failed", id, code)
+	for _, id := range []int64{0, 1, 10, 100, -10, 179846308, 1798463080, 1798463081, math.MaxInt64, math.MinInt64} {
+		code := GenCodeReverse(id)
+		n, err := CodeToIDReverse(code)
+		if err != nil || n != id {
+			t.Errorf("id %d code %q got %d, %v", id, code, n, err)
+		}
 	}
+	if GenCodeReverse(179846308) != "HPD02F" {
+		t.Error("legacy code changed")
+	}
+}
 
+func TestBase34Limits(t *testing.T) {
+	if n, err := CodeToIDBase34(GenCodeBase34(math.MaxUint64)); n != math.MaxUint64 || err != nil {
+		t.Fatal(n, err)
+	}
+	for _, code := range []string{"", "I", "ZZZZZZZZZZZZZ"} {
+		if _, err := CodeToIDBase34([]byte(code)); err == nil {
+			t.Error(code)
+		}
+	}
 }

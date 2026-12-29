@@ -68,38 +68,14 @@ func (fs *FallbackSampler) take(now time.Time, itemCost float64) bool {
 	defer fs.mu.Unlock()
 
 	if fs.lastTick.IsZero() {
+		fs.lastTick = now
+	} else if now.After(fs.lastTick) {
+		fs.quotaBalance = min(quotaBalance, fs.quotaBalance+now.Sub(fs.lastTick).Seconds())
+		fs.lastTick = now
+	}
+	if fs.quotaBalance < itemCost {
 		return false
-		//fs.lastTick = now
 	}
-
-	if fs.quotaBalance >= itemCost {
-		fs.quotaBalance -= itemCost
-		return true
-	}
-
-	// update quota balance based on elapsed time
-	fs.refreshQuotaBalanceLocked(now)
-
-	if fs.quotaBalance >= itemCost {
-		fs.quotaBalance -= itemCost
-		return true
-	}
-
-	return false
-}
-
-// refreshQuotaBalanceLocked refreshes the quotaBalance considering elapsedTime.
-// It is assumed the lock is held when calling this.
-func (fs *FallbackSampler) refreshQuotaBalanceLocked(now time.Time) {
-	elapsedTime := now.Sub(fs.lastTick)
-	fs.lastTick = now
-
-	// when elapsedTime is higher than 1 even then we need to keep quotaBalance
-	// near to 1 so making elapsedTime to 1 for only borrowing 1 per second case
-	if elapsedTime.Seconds() > quotaBalance {
-		fs.quotaBalance += quotaBalance
-	} else {
-		// calculate how much credit have we accumulated since the last tick
-		fs.quotaBalance += elapsedTime.Seconds()
-	}
+	fs.quotaBalance -= itemCost
+	return true
 }

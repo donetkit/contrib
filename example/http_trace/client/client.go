@@ -15,9 +15,8 @@
 package main
 
 import (
-	"fmt"
+	"github.com/donetkit/contrib/tracer"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/jaeger"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -29,15 +28,10 @@ const (
 
 func initTracer() *sdktrace.TracerProvider {
 
-	exp, _ := jaeger.New(jaeger.WithAgentEndpoint(jaeger.WithAgentHost("127.0.0.1"), jaeger.WithAgentPort(fmt.Sprintf("%d", 6831))))
-	//exp, err := jaeger.New(jaeger.WithCollectorEndpoint(jaeger.WithEndpoint(url)))
-
-	// For the demonstration, use sdktrace.AlwaysSample sampler to sample all traces.
-	// In a production application, use sdktrace.ProbabilitySampler with a desired probability.
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithSampler(sdktrace.AlwaysSample()),
-		sdktrace.WithBatcher(exp),
-	)
+	tp, err := tracer.NewTracerProvider(service, "127.0.0.1", environment, 4318, sdktrace.AlwaysSample())
+	if err != nil {
+		panic(err)
+	}
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	return tp

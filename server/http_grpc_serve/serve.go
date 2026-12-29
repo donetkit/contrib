@@ -3,26 +3,29 @@ package http_grpc_serve
 import (
 	"context"
 	"fmt"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
 	"github.com/donetkit/contrib-log/glog"
 	"github.com/donetkit/contrib/pkg/discovery"
 	server2 "github.com/donetkit/contrib/server"
+	"github.com/donetkit/contrib/server/internal/grpcstop"
 	"github.com/donetkit/contrib/server/systemsignal"
 	"github.com/donetkit/contrib/tracer"
 	"github.com/donetkit/contrib/utils/console_colors"
 	"github.com/donetkit/contrib/utils/files"
 	"github.com/donetkit/contrib/utils/gtime"
 	chost "github.com/donetkit/contrib/utils/host"
-	"github.com/grpc-ecosystem/grpc-gateway/runtime"
-	"github.com/shirou/gopsutil/host"
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
+	"github.com/shirou/gopsutil/v4/host"
 	"github.com/soheilhy/cmux"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	"math"
-	"net"
-	"net/http"
-	"os"
-	"strconv"
-	"time"
 )
 
 const (
@@ -34,6 +37,8 @@ const (
 )
 
 type Server struct {
+	shutdownOnce    sync.Once
+	stopOnce        sync.Once
 	exit            chan struct{}
 	Ctx             context.Context
 	Tracer          *tracer.Server
@@ -131,23 +136,27 @@ func New(opts ...Option) *Server {
 }
 
 func (s *Server) Stop() {
-	s.tcpMux.Close()
+	s.Shutdown()
 }
 
 func (s *Server) start() {
 	s.Router.Handle("/", s.ServerMux)
 
 	s.httpServer = &http.Server{
-		Addr:         fmt.Sprintf("%s:%d", s.Host, s.Port),
-		Handler:      s.Router,
-		ReadTimeout:  s.readTimeout,
-		WriteTimeout: s.writerTimeout,
-		IdleTimeout:  s.idleTimeout,
+		Addr:              net.JoinHostPort(s.Host, strconv.Itoa(s.Port)),
+		Handler:           s.Router,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       s.readTimeout,
+		WriteTimeout:      s.writerTimeout,
+		IdleTimeout:       s.idleTimeout,
 	}
 
-	if err := s.httpServer.Serve(s.HTTPListener); err != nil {
-		panic(err)
-	}
+	go func() {
+		defer s.Shutdown()
+		if err := s.httpServer.Serve(s.HTTPListener); err != nil && err != http.ErrServerClosed {
+			s.Logger.Error(err)
+		}
+	}()
 }
 
 func (s *Server) IsDevelopment() bool {
@@ -206,39 +215,37 @@ func (s *Server) Run() {
 	if s.GServer == nil {
 		s.NewServer()
 	}
-	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
+	addr := net.JoinHostPort(s.Host, strconv.Itoa(s.Port))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		s.Logger.Error(err)
-		os.Exit(0)
+		return
 	}
 	s.tcpMux = cmux.New(listener)
+	s.tcpMux.SetReadTimeout(10 * time.Second)
 
 	s.GRPCListener = s.tcpMux.MatchWithWriters(cmux.HTTP2MatchHeaderFieldPrefixSendSettings("content-type", "application/grpc"))
 	s.HTTPListener = s.tcpMux.Match(cmux.HTTP1Fast())
 
-	go func() {
-		s.registerGRPC(s.Ctx, s)
-	}()
-
-	go func() {
+	defer listener.Close()
+	if s.registerHTTP != nil {
 		s.registerHTTP(s.Ctx, s)
-		s.start()
-	}()
-
-	go func() {
-		if err := s.tcpMux.Serve(); err != nil && err != grpc.ErrServerStopped {
-			return
-		}
-	}()
+	}
+	s.start()
+	if s.registerGRPC != nil {
+		go s.registerGRPC(s.Ctx, s)
+	} else {
+		go func() {
+			defer s.Shutdown()
+			if err := s.GServer.Serve(s.GRPCListener); err != nil && err != grpc.ErrServerStopped {
+				s.Logger.Error(err)
+			}
+		}()
+	}
+	go func() { defer s.Shutdown(); _ = s.tcpMux.Serve() }()
 	s.registerDiscovery()
 	s.printLog()
-	systemsignal.HookSignals(s)
-	//s.awaitSignal()
-	select {
-	case _ = <-s.exit:
-		os.Exit(0)
-	}
+	s.StopNotify(systemsignal.Wait(s.exit))
 }
 
 func (s *Server) SetRunMode(mode string) {
@@ -246,15 +253,19 @@ func (s *Server) SetRunMode(mode string) {
 }
 
 func (s *Server) StopNotify(sig os.Signal) {
-	s.Logger.Info("receive a signal, " + "signal: " + sig.String())
-	s.stop()
-	if s.Tracer != nil {
-		s.Tracer.Stop(s.Ctx)
-	}
+	s.stopOnce.Do(func() {
+		if sig != nil {
+			s.Logger.Info("receive signal: " + sig.String())
+		}
+		s.stop()
+		if s.Tracer != nil {
+			s.Tracer.Stop(s.Ctx)
+		}
+	})
 }
 
 func (s *Server) Shutdown() {
-	close(s.exit)
+	s.shutdownOnce.Do(func() { close(s.exit) })
 }
 
 func (s *Server) stop() {
@@ -262,8 +273,14 @@ func (s *Server) stop() {
 	if err := s.deregister(); err != nil {
 		s.Logger.Error("deregister http webserve error", err.Error())
 	}
-	s.GServer.GracefulStop()
-	//time.Sleep(time.Second * 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		_ = s.httpServer.Close()
+	}
+	grpcstop.Shutdown(ctx, s.GServer)
+	s.tcpMux.Close()
+
 	s.Logger.Info("Server is stopped.")
 }
 

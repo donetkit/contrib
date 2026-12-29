@@ -3,10 +3,11 @@ package redis
 import (
 	"encoding/hex"
 	"fmt"
-	"github.com/donetkit/contrib/utils/gstring"
-	"github.com/go-redis/redis/v8"
 	"strconv"
 	"time"
+
+	"github.com/donetkit/contrib/utils/gstring"
+	"github.com/redis/go-redis/v9"
 )
 
 func CmdString(cmd redis.Cmder) string {

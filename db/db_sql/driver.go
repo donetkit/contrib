@@ -16,6 +16,7 @@ func Open(driverName, dsn string, opts ...Option) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer db.Close()
 	return patchDB(db, dsn, opts...)
 }
 

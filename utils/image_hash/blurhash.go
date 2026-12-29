@@ -2,10 +2,11 @@ package image_hash
 
 import (
 	"errors"
-	"github.com/donetkit/contrib/utils/image_hash/transforms"
 	"image"
 	"math"
 	"unicode/utf8"
+
+	"github.com/donetkit/contrib/utils/image_hash/transforms"
 )
 
 const (
@@ -26,7 +27,7 @@ func EncodeBlurHashFast(img image.Image) (string, error) {
 	if yComponents < 1 || yComponents > 9 {
 		return "", errors.New("error invalid number of y components")
 	}
-	if img.Bounds().Max.Y != height && img.Bounds().Max.X != width {
+	if img == nil || img.Bounds().Size() != image.Pt(width, height) {
 		return "", errors.New("error invalid image size")
 	}
 

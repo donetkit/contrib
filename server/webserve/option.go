@@ -1,9 +1,10 @@
 package webserve
 
 import (
-	"github.com/donetkit/contrib-log/glog"
 	"net/http"
 	"time"
+
+	"github.com/donetkit/contrib-log/glog"
 )
 
 // Option for queue system
@@ -37,10 +38,25 @@ func WithHandler(handler http.Handler) Option {
 	}
 }
 
-//WithHttpServer set httpServer function
-func WithHttpServer(httpServer http.Server) Option {
+// WithHttpServer set httpServer function
+func WithHttpServer(httpServer *http.Server) Option {
 	return func(s *Server) {
+		if httpServer == nil {
+			return
+		}
 		s.httpServer = httpServer
+		if httpServer.Handler != nil {
+			s.handler = httpServer.Handler
+		}
+		if httpServer.ReadTimeout != 0 {
+			s.readTimeout = httpServer.ReadTimeout
+		}
+		if httpServer.WriteTimeout != 0 {
+			s.writerTimeout = httpServer.WriteTimeout
+		}
+		if httpServer.MaxHeaderBytes != 0 {
+			s.maxHeaderBytes = httpServer.MaxHeaderBytes
+		}
 	}
 }
 

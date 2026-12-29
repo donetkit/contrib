@@ -18,51 +18,40 @@ func Marshal(value interface{}) ([]byte, error) {
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return []byte(strconv.FormatUint(v.Uint(), 10)), nil
 	case reflect.String:
-		return []byte(value.(string)), nil
+		return []byte(v.String()), nil
 	case reflect.Map:
 	}
 	k, err := json.Marshal(value)
 	return k, err
 }
 
-func Unmarshal(byt []byte, ptr interface{}) (err error) {
-	if bytes, ok := ptr.(*[]byte); ok {
-		*bytes = byt
-		return
+func Unmarshal(data []byte, ptr any) error {
+	v := reflect.ValueOf(ptr)
+	if v.Kind() != reflect.Pointer || v.IsNil() {
+		return fmt.Errorf("destination must be a non-nil pointer")
 	}
-
-	if v := reflect.ValueOf(ptr); v.Kind() == reflect.Ptr {
-		switch p := v.Elem(); p.Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			var i int64
-			i, err = strconv.ParseInt(string(byt), 10, 64)
-			if err != nil {
-				fmt.Printf("Deserialization: failed to parse int '%s': %s", string(byt), err)
-			} else {
-				p.SetInt(i)
-			}
-			return
-
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			var i uint64
-			i, err = strconv.ParseUint(string(byt), 10, 64)
-			if err != nil {
-				fmt.Printf("Deserialization: failed to parse uint '%s': %s", string(byt), err)
-			} else {
-				p.SetUint(i)
-			}
-			return
-		case reflect.String:
-			var i uint64
-			i, err = strconv.ParseUint(string(byt), 10, 64)
-			if err != nil {
-				fmt.Printf("Deserialization: failed to parse uint '%s': %s", string(byt), err)
-			} else {
-				p.SetUint(i)
-			}
-			return
+	if dest, ok := ptr.(*[]byte); ok {
+		*dest = data
+		return nil
+	}
+	p := v.Elem()
+	switch p.Kind() {
+	case reflect.String:
+		p.SetString(string(data))
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strconv.ParseInt(string(data), 10, p.Type().Bits())
+		if err != nil {
+			return err
 		}
+		p.SetInt(n)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(string(data), 10, p.Type().Bits())
+		if err != nil {
+			return err
+		}
+		p.SetUint(n)
+	default:
+		return json.Unmarshal(data, ptr)
 	}
-	err = json.Unmarshal(byt, &ptr)
-	return
+	return nil
 }

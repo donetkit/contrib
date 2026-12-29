@@ -2,14 +2,15 @@ package consul
 
 import (
 	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"sync"
+
 	discovery2 "github.com/donetkit/contrib/pkg/discovery"
 	"github.com/donetkit/contrib/utils/host"
 	"github.com/donetkit/contrib/utils/uuid"
-	consulApi "github.com/hashicorp/consul/api"
-	"github.com/pkg/errors"
-	"net"
-	"os"
-	"time"
+	consulApi "github.com/hashicorp/consul/api/v2"
 )
 
 /*
@@ -38,6 +39,7 @@ HTTP
 */
 
 type Client struct {
+	tagsMu  sync.RWMutex
 	client  *consulApi.Client
 	options *discovery2.Config
 }
@@ -62,89 +64,27 @@ func New(opts ...discovery2.Option) (*Client, error) {
 	for _, opt := range opts {
 		opt(cfg)
 	}
-	consulCli, err := consulApi.NewClient(&consulApi.Config{Address: fmt.Sprintf("%s:%d", cfg.RegisterAddr, cfg.RegisterPort)})
+	consulCli, err := consulApi.NewClient(&consulApi.Config{Address: net.JoinHostPort(cfg.RegisterAddr, strconv.Itoa(cfg.RegisterPort))})
 	if err != nil {
-		return nil, errors.Wrap(err, "create consul client error")
+		return nil, fmt.Errorf("create consul client error: %w", err)
 	}
 	consulClient := &Client{
 		options: cfg,
 		client:  consulCli,
 	}
-	consulClient.checkHealthyStatus()
+
 	return consulClient, nil
 }
 
 // SetTags set tags []string
 func (s *Client) SetTags(tags ...string) {
-	s.options.Tags = tags
+	s.tagsMu.Lock()
+	defer s.tagsMu.Unlock()
+	s.options.Tags = slices.Clone(tags)
 }
 
-func (s *Client) checkHealthyStatus() {
-	if s.options.CheckHealthyStatus {
-		switch s.options.CheckType {
-		case "HTTP":
-			s.checkHealthyHttp()
-		case "TCP":
-			s.checkHealthyTCP()
-		case "GRPC":
-			s.checkHealthyGRPC()
-		}
-	}
-
-}
-
-func (s *Client) checkHealthyHttp() {
-	go func() {
-		time.Sleep(time.Second * 5)
-		ticker := time.NewTicker(time.Duration(s.options.IntervalTime) * time.Second)
-		for {
-			select {
-			case <-ticker.C:
-				var timeNow = time.Now().Add(time.Duration(s.options.IntervalTime*s.options.CheckResponse.RetryCount)*time.Second*-1).UnixNano() / 1000 / 1000
-				if timeNow > s.options.CheckResponse.GetOnTime() {
-					ticker.Stop()
-					os.Exit(3)
-				}
-			}
-		}
-	}()
-}
-
-func (s *Client) checkHealthyTCP() {
-	go func() {
-		time.Sleep(time.Second * 5)
-		ticker := time.NewTicker(time.Duration(s.options.IntervalTime) * time.Second)
-		for {
-			select {
-			case <-ticker.C:
-				conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", s.options.CheckAddr, s.options.CheckPort), 3*time.Second)
-				if err == nil {
-					conn.Close()
-					s.options.CheckResponse.Result()
-				}
-				var timeNow = time.Now().Add(time.Duration(s.options.IntervalTime*s.options.CheckResponse.RetryCount)*time.Second*-1).UnixNano() / 1000 / 1000
-				if timeNow > s.options.CheckResponse.GetOnTime() {
-					ticker.Stop()
-					os.Exit(3)
-				}
-			}
-		}
-	}()
-}
-
-func (s *Client) checkHealthyGRPC() {
-	go func() {
-		time.Sleep(time.Second * 5)
-		ticker := time.NewTicker(time.Duration(s.options.IntervalTime) * time.Second)
-		for {
-			select {
-			case <-ticker.C:
-				var timeNow = time.Now().Add(time.Duration(s.options.IntervalTime*s.options.CheckResponse.RetryCount)*time.Second*-1).UnixNano() / 1000 / 1000
-				if timeNow > s.options.CheckResponse.GetOnTime() {
-					ticker.Stop()
-					os.Exit(3)
-				}
-			}
-		}
-	}()
+func (s *Client) tags() []string {
+	s.tagsMu.RLock()
+	defer s.tagsMu.RUnlock()
+	return slices.Clone(s.options.Tags)
 }

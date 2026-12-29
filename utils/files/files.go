@@ -34,83 +34,70 @@ func FileExists(path string) (bool, error) {
 
 // CopyFile 拷贝文件
 func CopyFile(src, dst string) bool {
-	if len(src) == 0 || len(dst) == 0 {
+	if src == "" || dst == "" {
 		return false
 	}
-	srcFile, e := os.OpenFile(src, os.O_RDONLY, os.ModePerm)
-	if e != nil {
-		panic(e)
+	in, err := os.Open(src)
+	if err != nil {
+		return false
 	}
-	defer srcFile.Close()
-
-	dst = strings.Replace(dst, "\\", "/", -1)
-	dstPathArr := strings.Split(dst, "/")
-	dstPathArr = dstPathArr[0 : len(dstPathArr)-1]
-	dstPath := strings.Join(dstPathArr, "/")
-
-	dstFileInfo := GetFileInfo(dstPath)
-	if dstFileInfo == nil {
-		if e := os.MkdirAll(dstPath, os.ModePerm); e != nil {
-			panic(e)
-		}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
 	}
-
-	dstFile, e := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_RDWR, os.ModePerm)
-	if e != nil {
-		panic(e)
-	}
-	defer dstFile.Close()
-
-	if _, e := io.Copy(dstFile, srcFile); e != nil {
-		panic(e)
-	} else {
+	if dest, err := os.Stat(dst); err == nil && os.SameFile(info, dest) {
 		return true
 	}
-
-}
-
-// CopyPath 拷贝目录
-func CopyPath(src, dst string) bool {
-	srcFileInfo := GetFileInfo(src)
-	if srcFileInfo == nil || !srcFileInfo.IsDir() {
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return false
 	}
-	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			panic(err)
-		}
-		relationPath := strings.Replace(path, src, DirDot(), -1)
-		dstPath := strings.TrimRight(strings.TrimRight(dst, "/"), "\\") + relationPath
-		if !info.IsDir() {
-			if CopyFile(path, dstPath) {
-				return nil
-			} else {
-				return errors.New(path + " copy fail")
-			}
-		} else {
-			if _, err := os.Stat(dstPath); err != nil {
-				if os.IsNotExist(err) {
-					if err := os.MkdirAll(dstPath, os.ModePerm); err != nil {
-						panic(err)
-						return err
-					} else {
-						return nil
-					}
-				} else {
-					panic(err)
-					return err
-				}
-			} else {
-				return nil
-			}
-		}
-	})
-
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
 	if err != nil {
-		panic(err)
+		return false
 	}
-	return true
+	_, err = io.Copy(out, in)
+	return out.Close() == nil && err == nil
+}
 
+// CopyPath copies a directory tree, rejecting nested destinations.
+func CopyPath(src, dst string) bool {
+	if src == "" || dst == "" {
+		return false
+	}
+	root, err := filepath.Abs(src)
+	if err != nil {
+		return false
+	}
+	target, err := filepath.Abs(dst)
+	if err != nil {
+		return false
+	}
+	if rel, err := filepath.Rel(root, target); err == nil && filepath.IsLocal(rel) {
+		return false
+	}
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		dest := filepath.Join(target, rel)
+		if entry.IsDir() {
+			return os.MkdirAll(dest, 0755)
+		}
+		if !CopyFile(path, dest) {
+			return errors.New(path + " copy failed")
+		}
+		return nil
+	})
+	return err == nil
 }
 
 // GetFileInfo 获取文件信息
@@ -125,15 +112,7 @@ func GetFileInfo(src string) os.FileInfo {
 	}
 }
 
-func WriteFile(filePath string, content string) error {
-	f, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE, 0644)
-	defer f.Close()
-	if err != nil {
-		return err
-	}
-	_, err = f.WriteString(content)
-	return err
-}
+func WriteFile(filePath, content string) error { return os.WriteFile(filePath, []byte(content), 0644) }
 
 func RemoveFile(filePath string) error {
 	return os.Remove(filePath)
@@ -155,17 +134,7 @@ func GetCurrentDirectory() string {
 	return strings.Replace(dir, "\\", "/", -1) //将\替换成/
 }
 
-func PathExists(path string) (bool, error) {
-	f, err := os.Stat(path)
-	_ = f
-	if err == nil {
-		return true, nil
-	}
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	return false, err
-}
+func PathExists(path string) (bool, error) { return FileExists(path) }
 
 func CreateDir(filePath string) error {
 	err := os.MkdirAll(filePath, 0755)

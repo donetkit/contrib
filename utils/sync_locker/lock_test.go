@@ -86,6 +86,7 @@ func TestNewLocker4(t *testing.T) {
 func lockerTest(lockerObj *Locker, succeedCount *int, count int, ch chan bool) {
 	if success, _, _ := lockerObj.Lock(10000); !success {
 		fmt.Printf("[%v]获取锁超时\n", time.Now())
+		ch <- false
 		return
 	}
 	defer lockerObj.Unlock()
